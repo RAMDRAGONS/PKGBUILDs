@@ -2,7 +2,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 _pkgbase=azahar
 pkgname=("$_pkgbase-git")
-pkgver=2127.0.rc3.r0.g11eceda
+pkgver=2127.0.1.r20.g3625aa0
 pkgrel=1
 pkgdesc="Nintendo 3DS emulator based on Citra"
 arch=('x86_64')
@@ -57,11 +57,11 @@ source=(
 	"$_pkgbase-mcl::git+https://github.com/azahar-emu/mcl.git"
 	"$_pkgbase-microtar::git+https://github.com/azahar-emu/microtar.git"
 	"$_pkgbase-sirit::git+https://github.com/azahar-emu/sirit.git"
+	"$_pkgbase-teakra::git+https://github.com/azahar-emu/teakra.git"
 	"dds-ktx::git+https://github.com/septag/dds-ktx.git"
 	"faad2::git+https://github.com/knik0/faad2.git"
 	"libretro-common::git+https://github.com/libretro/libretro-common.git"
 	"nihstro::git+https://github.com/neobrain/nihstro.git"
-	"teakra::git+https://github.com/wwylele/teakra.git"
 	"xbyak::git+https://github.com/herumi/xbyak.git"
 	"xxhash::git+https://github.com/Cyan4973/xxHash.git"
 	"ffmpeg.patch"
@@ -100,7 +100,7 @@ prepare() {
 	git config submodule.faad2.url ../faad2
 	git config submodule.nihstro.url ../nihstro
 	git config submodule.sirit.url ../$_pkgbase-sirit
-	git config submodule.teakra.url ../teakra
+	git config submodule.teakra.url ../$_pkgbase-teakra
 	git config submodule.microtar.url ../$_pkgbase-microtar
 	git config submodule.xbyak.url ../xbyak
 	git -c protocol.file.allow=always submodule update
@@ -112,6 +112,9 @@ prepare() {
 	sed -i '/check_submodules_present()/d' CMakeLists.txt
 	# use system spirv-tools
 	sed -i '/spirv-tools/d' externals/CMakeLists.txt
+	# include <climits> for CHAR_BIT in teakra x64 JIT
+	grep -q '<climits>' externals/teakra/src/jit_x64.h || \
+		sed -i '/#include <bitset>/a #include <climits>' externals/teakra/src/jit_x64.h
 	# allow system FFmpeg version (upstream pins exact AVUTIL 59.x)
 	sed -i 's/find_package(FFmpeg 59/find_package(FFmpeg/' CMakeLists.txt
 	# fix compatibility with FFmpeg 8+ / 9+
