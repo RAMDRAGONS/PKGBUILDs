@@ -3,7 +3,7 @@
 pkgname=shadowrecomp-git
 _pkgname=ShadowRecomp
 _appid=io.github.foxworkshop.shadowrecomp
-pkgver=1.0.1.r12.g02b96a0
+pkgver=1.0.1.r25.g7d3a645
 pkgrel=1
 pkgdesc="An unofficial PC port of the Xbox version of Shadow the Hedgehog, created through the process of static recompilation. (Git version)"
 arch=('x86_64')
@@ -65,7 +65,7 @@ sha256sums=('SKIP'
             'SKIP'
             'SKIP'
             'SKIP'
-            '853a6aec0a647446b9c53fe5ba04b3f3d08e5ab93f5a282768d9b2800b5d2039'
+            '33781e7f092e5fe6e30e580ef72a4bfc3a0ded04e872719d3cdbe51129cf1ba7'
             'e1ce54b6516dd902cacb61d9f4ba57d26a2a69bf417dac655cf654543a3a597d'
             '04ffb38779ba2a5398c0ded683229e5bdef58a2c4dc816441aa3f107a46aefb4'
             'eda6ba302ea5c6ec382e23227bfa3b7a628c8a41cfaaabce6fb510c0777a73b3'

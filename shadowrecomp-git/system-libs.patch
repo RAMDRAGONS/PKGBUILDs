@@ -53,19 +53,21 @@ index 2efeb45..42105d7 100644
  # Ship symbols with release builds (for now)
  if (MSVC)
      # To generate PDB needs DEBUG, but doing so disables REF, ICF (re-enabling).
-@@ -39,11 +72,15 @@ endif()
+@@ -39,13 +72,17 @@ endif()
  string(TOLOWER "${SHADOW_RECOMP_ARCHITECTURE}" SHADOW_RECOMP_ARCHITECTURE)
  message(STATUS "Detected architecture: ${SHADOW_RECOMP_ARCHITECTURE}")
  
 +# Later options win, so only supply CPU defaults the user's flags don't already
 +# decide. An explicit -march also implies its own tuning.
  if (SHADOW_RECOMP_ARCHITECTURE STREQUAL "x86_64" OR SHADOW_RECOMP_ARCHITECTURE STREQUAL "amd64")
+     # Override with -DSHADOW_RECOMP_MARCH=..., e.g. x86-64-v2 for SSE4.2 (Nehalem, 2009).
+     set(SHADOW_RECOMP_MARCH "sandybridge" CACHE STRING "Target microarchitecture level for x86-64 builds")
 -    add_compile_options(
--        -march=sandybridge # You have a puter made after 2011, right?
--        -mtune=znver4      # Most probably have one circa 2022-2023
+-        -march=${SHADOW_RECOMP_MARCH} # Min supported puter x86 arch.
+-        -mtune=znver4                 # Most probably have one circa 2022-2023
 -    )
 +    if (NOT CMAKE_CXX_FLAGS MATCHES "-march=")
-+        add_compile_options(-march=sandybridge) # You have a puter made after 2011, right?
++        add_compile_options(-march=${SHADOW_RECOMP_MARCH}) # Min supported puter x86 arch.
 +        if (NOT CMAKE_CXX_FLAGS MATCHES "-mtune=")
 +            add_compile_options(-mtune=znver4) # Most probably have one circa 2022-2023
 +        endif()
