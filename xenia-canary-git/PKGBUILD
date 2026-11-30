@@ -3,7 +3,7 @@
 _binname=xenia_canary
 _branchname=canary_experimental
 pkgname=xenia-canary-git
-pkgver=r8981.4f04bc7cc
+pkgver=r9128.7cc698cf2
 pkgrel=1
 pkgdesc='An experimental emulator for the Xbox 360.'
 arch=('x86_64')
@@ -65,7 +65,7 @@ sha256sums=('SKIP'
             '6df34559e1bb42e1c0a67152a8f1ebd8c59bd890f6d7625f711ae80859165822'
             '5151b8e7ed2c56c0b96a746d8910d383f2e729f459f19c4638bd03c9699b2758'
             '51f3ec6c06d2cbb7e27f8235c1aa2fc2ca99123462d9580f868104fef603068d'
-            'd56f9c3e4cebb3816c2fc18fab3f7c1bc7c3f24820c2e2e34e23d9dbcc0741f0')
+            '1f27c013e5ece458c5aba1a89852ef4b6d644b23d295a0975c9384e3c23a7709')
 
 pkgver() {
   printf 'r%s.%s' "$(git -C ${pkgname} rev-list --count HEAD)" "$(git -C ${pkgname} rev-parse --short HEAD)"

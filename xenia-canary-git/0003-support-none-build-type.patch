@@ -1,8 +1,8 @@
-diff --git i/CMakeLists.txt w/CMakeLists.txt
-index 30febc4b7..6e531957e 100644
---- i/CMakeLists.txt
-+++ w/CMakeLists.txt
-@@ -163,8 +163,8 @@ if(MSVC)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5bdf889d6..000000000 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -169,8 +169,8 @@ if(MSVC)
    # Debug already has /Zi by default
  
    # Release
@@ -13,7 +13,7 @@ index 30febc4b7..6e531957e 100644
    add_compile_options($<$<CONFIG:Release>:/Gw>)
    add_compile_options($<$<CONFIG:Release>:/GS->)  # NoBufferSecurityCheck
    add_compile_options($<$<CONFIG:Release>:/Zi>)    # Generate PDB debug info
-@@ -286,15 +286,15 @@ else()
+@@ -292,15 +292,15 @@ else()
  
    # Release
    add_compile_definitions(
@@ -31,6 +31,6 @@ index 30febc4b7..6e531957e 100644
 +  add_compile_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-flto=thin>)
 +  add_link_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-flto=thin>)
 +  add_link_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-fuse-ld=lld>)
-   find_program(LLVM_AR NAMES llvm-ar)
-   find_program(LLVM_RANLIB NAMES llvm-ranlib)
-   if(LLVM_AR)
+   get_filename_component(XE_COMPILER_REAL_PATH "${CMAKE_CXX_COMPILER}" REALPATH)
+   get_filename_component(XE_COMPILER_DIR "${XE_COMPILER_REAL_PATH}" DIRECTORY)
+   string(REGEX MATCH "^[0-9]+" XE_COMPILER_MAJOR "${CMAKE_CXX_COMPILER_VERSION}")
