@@ -1,6 +1,6 @@
 pkgbase = marathonrecomp-git
 	pkgdesc = An unofficial PC port of the Xbox 360 version of Sonic the Hedgehog (2006) created through the process of static recompilation. (Git version)
-	pkgver = 1.0.0.r11.gb91b3173
+	pkgver = 1.0.1.r0.g9d6f836
 	pkgrel = 1
 	url = https://github.com/sonicnext-dev/MarathonRecomp
 	arch = x86_64
@@ -19,7 +19,7 @@ pkgbase = marathonrecomp-git
 	depends = tomlplusplus
 	depends = xxhash
 	depends = zstd
-	provides = marathonrecomp=1.0.0.r11.gb91b3173
+	provides = marathonrecomp=1.0.1.r0.g9d6f836
 	conflicts = marathonrecomp
 	source = git+https://github.com/sonicnext-dev/MarathonRecomp.git
 	source = git+https://github.com/sonicnext-dev/MarathonRecompResources
@@ -49,6 +49,7 @@ pkgbase = marathonrecomp-git
 	source = system-libs.patch
 	source = fmt-10-compat.patch
 	source = guestbasetexture-destructor.patch
+	source = vulkan-portability-subset.patch
 	source = default.xex
 	source = shader.arc
 	source = shader_lt.arc
@@ -80,6 +81,7 @@ pkgbase = marathonrecomp-git
 	sha256sums = ab2b895cac837993e4937ae26b031265cf57fc14c83cfa618a8df9578d86373f
 	sha256sums = 7a8e6450e7b22fd1d9c4a2048beb58f3fedecb2bebb5f183bdf14722f7315a27
 	sha256sums = a711d0f02fc56a8f76f43d7e469d7287a77eb4f8cd1718a8a3cbd3befc94286b
+	sha256sums = 31df0f78e29953e088430dccce8134698a164b7750ae9a394cf57a71f1f61718
 	sha256sums = 373689b7c8bc839fbc00f55f756da7a1ff55d786d043423606db8bf7f3905c94
 	sha256sums = 1bc8fd8d7a879ec6dcef4321ff19b8cbb05fabfc127f063ad56c9a7214e52ae2
 	sha256sums = ca08119e9ee97e6a6fc4e2d48ad9492412d710f6ee8480e6a5318aa922659011
