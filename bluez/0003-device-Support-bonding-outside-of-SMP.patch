@@ -1,0 +1,236 @@
+diff --git i/src/adapter.c w/src/adapter.c
+index 1a21c30..2acd7ac 100644
+--- i/src/adapter.c
++++ w/src/adapter.c
+@@ -10379,6 +10379,12 @@ static void remove_keys(struct btd_adapter *adapter,
+ 	g_key_file_free(key_file);
+ }
+ 
++void btd_adapter_remove_stored_keys(struct btd_adapter *adapter,
++				struct btd_device *device, uint8_t bdaddr_type)
++{
++	remove_keys(adapter, device, bdaddr_type);
++}
++
+ static void unpaired_callback(uint16_t index, uint16_t length,
+ 					const void *param, void *user_data)
+ {
+diff --git i/src/adapter.h w/src/adapter.h
+index ca46679..1708f55 100644
+--- i/src/adapter.h
++++ w/src/adapter.h
+@@ -203,6 +203,8 @@ int btd_adapter_disconnect_device(struct btd_adapter *adapter,
+ 							const bdaddr_t *bdaddr,
+ 							uint8_t bdaddr_type);
+ 
++void btd_adapter_remove_stored_keys(struct btd_adapter *adapter,
++				struct btd_device *device, uint8_t bdaddr_type);
+ int btd_adapter_remove_bonding(struct btd_adapter *adapter,
+ 				const bdaddr_t *bdaddr, uint8_t bdaddr_type);
+ 
+diff --git i/src/device.c w/src/device.c
+index d37f871..da93618 100644
+--- i/src/device.c
++++ w/src/device.c
+@@ -291,6 +291,8 @@ struct btd_device {
+ 	gboolean	blocked;
+ 	gboolean	auto_connect;
+ 	gboolean	disable_auto_connect;
++	btd_device_bond_func_t external_bond;
++	void		*external_bond_data;
+ 	gboolean	general_connect;
+ 
+ 	bool		legacy;
+@@ -3408,6 +3410,72 @@ static void bonding_request_free(struct bonding_req *bonding)
+ 	g_free(bonding);
+ }
+ 
++struct external_bonding_match {
++	btd_device_bond_match_func_t match;
++};
++
++/* Recognize such devices before their services are known, as for Pair() */
++static struct queue *external_bonding_matches;
++
++int btd_device_add_external_bonding_match(btd_device_bond_match_func_t match)
++{
++	struct external_bonding_match *entry;
++
++	if (!match)
++		return -EINVAL;
++
++	if (!external_bonding_matches)
++		external_bonding_matches = queue_new();
++
++	entry = new0(struct external_bonding_match, 1);
++	entry->match = match;
++	queue_push_tail(external_bonding_matches, entry);
++
++	return 0;
++}
++
++static bool external_bonding_match_equal(const void *data,
++						const void *match_data)
++{
++	const struct external_bonding_match *entry = data;
++	const btd_device_bond_match_func_t *match = match_data;
++
++	return entry->match == *match;
++}
++
++void btd_device_remove_external_bonding_match(
++					btd_device_bond_match_func_t match)
++{
++	free(queue_remove_if(external_bonding_matches,
++				external_bonding_match_equal, &match));
++
++	if (queue_isempty(external_bonding_matches)) {
++		queue_destroy(external_bonding_matches, NULL);
++		external_bonding_matches = NULL;
++	}
++}
++
++static bool external_bonding_matches_device(const void *data,
++						const void *match_data)
++{
++	const struct external_bonding_match *entry = data;
++
++	return entry->match((struct btd_device *) match_data);
++}
++
++static bool device_bonds_externally(struct btd_device *device)
++{
++	return device->external_bond ||
++		queue_find(external_bonding_matches,
++				external_bonding_matches_device, device);
++}
++
++void btd_device_foreach_manufacturer_data(struct btd_device *device,
++						bt_device_ad_func_t func, void *data)
++{
++	bt_ad_foreach_manufacturer_data(device->ad, func, data);
++}
++
+ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 								void *data)
+ {
+@@ -3485,7 +3553,15 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
+ 			device_set_auto_connect(device, TRUE);
+ 		}
+ 
+-		if (!state->connected && btd_le_connect_before_pairing())
++		if (device_bonds_externally(device) && !state->connected)
++			err = device_connect_le(device);
++		else if (device->external_bond)
++			err = device->external_bond(device,
++						device->external_bond_data);
++		else if (device_bonds_externally(device))
++			/* The profile bonds once it accepts the connection */
++			err = 0;
++		else if (!state->connected && btd_le_connect_before_pairing())
+ 			err = device_connect_le(device);
+ 		else if (!state->connected || !bt_att_set_security(device->att,
+ 						BT_ATT_SECURITY_MEDIUM))
+@@ -4091,6 +4167,30 @@ void device_remove_connection(struct btd_device *device, uint8_t bdaddr_type,
+ 	else
+ 		btd_bearer_disconnected(device->le, reason);
+ 
++	/* Nothing else ends a bonding that doesn't go through SMP */
++	if (device_bonds_externally(device) && bdaddr_type != BDADDR_BREDR)
++		device_cancel_bonding(device, MGMT_STATUS_DISCONNECTED);
++
++	/*
++	 * The kernel reports an authentication failure on LE only when the
++	 * peer has no key for this link. SMP can't agree on a new one with
++	 * devices that bond outside of it, so the bond is dropped and the
++	 * device waits for a new connection.
++	 */
++	if (device_bonds_externally(device) && bdaddr_type != BDADDR_BREDR &&
++			reason == MGMT_DEV_DISCONN_AUTH_FAILURE &&
++			device->le_state.bonded) {
++		DBG("Remote lost the LTK, removing bond");
++		btd_adapter_remove_stored_keys(device->adapter, device,
++							device->bdaddr_type);
++		device->le_state.bonded = false;
++		btd_bearer_bonded(device->le);
++		if (!device->bredr_state.bonded)
++			g_dbus_emit_property_changed(dbus_conn, device->path,
++						DEVICE_INTERFACE, "Bonded");
++		btd_device_set_temporary(device, true);
++	}
++
+ 	/* Check paired status of both bearers since it's possible to be
+ 	 * paired but not connected via link key to LTK conversion.
+ 	 */
+@@ -6516,7 +6616,8 @@ static void gatt_client_init(struct btd_device *device)
+ 	if (btd_opts.gatt_channels > 1)
+ 		features |= BT_GATT_CHRC_CLI_FEAT_EATT;
+ 
+-	if (!btd_opts.gatt_seclevel && device->bonding) {
++	if (!btd_opts.gatt_seclevel && device->bonding &&
++					!device_bonds_externally(device)) {
+ 		DBG("Elevating security level since bonding is in progress");
+ 		bt_att_set_security(device->att, BT_ATT_SECURITY_MEDIUM);
+ 	}
+@@ -6856,7 +6957,7 @@ static void att_connect_cb(GIOChannel *io, GError *gerr, gpointer user_data)
+ 	if (!device_attach_att(device, io))
+ 		goto done;
+ 
+-	if (!device->bonding)
++	if (!device->bonding || device_bonds_externally(device))
+ 		goto done;
+ 
+ 	if (device->bonding->agent)
+@@ -7209,6 +7310,23 @@ void btd_device_set_temporary(struct btd_device *device, bool temporary)
+ 		store_services(device);
+ }
+ 
++/*
++ * For LE devices that agree on a key outside of SMP, through a profile that
++ * calls btd_adapter_store_ltk() once it has one. Pair() then connects without
++ * SMP, and calls bond for a device that is already connected.
++ */
++void btd_device_set_external_bonding(struct btd_device *device,
++					btd_device_bond_func_t bond,
++					void *user_data)
++{
++	if (!device)
++		return;
++
++	device->external_bond = bond;
++	device->external_bond_data = user_data;
++}
++
++
+ void btd_device_set_trusted(struct btd_device *device, gboolean trusted)
+ {
+ 	if (!device)
+diff --git i/src/device.h w/src/device.h
+index f3e9717..fba3dbd 100644
+--- i/src/device.h
++++ w/src/device.h
+@@ -115,6 +115,15 @@ void device_set_paired(struct btd_device *dev, uint8_t bdaddr_type);
+ void device_set_unpaired(struct btd_device *dev, uint8_t bdaddr_type);
+ void btd_device_set_temporary(struct btd_device *device, bool temporary);
+ void btd_device_set_trusted(struct btd_device *device, gboolean trusted);
++typedef int (*btd_device_bond_func_t)(struct btd_device *device,
++							void *user_data);
++void btd_device_set_external_bonding(struct btd_device *device,
++					btd_device_bond_func_t bond,
++					void *user_data);
++typedef bool (*btd_device_bond_match_func_t)(struct btd_device *device);
++int btd_device_add_external_bonding_match(btd_device_bond_match_func_t match);
++void btd_device_remove_external_bonding_match(
++					btd_device_bond_match_func_t match);
+ void btd_device_set_connectable(struct btd_device *device, bool connectable);
+ void device_set_bonded(struct btd_device *device, uint8_t bdaddr_type);
+ void device_set_legacy(struct btd_device *device, bool legacy);
+@@ -246,6 +255,8 @@ typedef void (*bt_device_ad_func_t)(void *data, void *user_data);
+ 
+ void btd_device_foreach_ad(struct btd_device *dev, bt_device_ad_func_t func,
+ 							void *data);
++void btd_device_foreach_manufacturer_data(struct btd_device *device,
++						bt_device_ad_func_t func, void *data);
+ int btd_device_skip_gatt_secondary(const char *service_uuid);
+ void btd_device_unskip_gatt_secondary(const char *service_uuid);
+ void btd_device_set_conn_param(struct btd_device *device, uint16_t min_interval,

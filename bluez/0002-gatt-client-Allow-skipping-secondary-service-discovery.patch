@@ -1,0 +1,262 @@
+diff --git c/src/device.c i/src/device.c
+index 6d1e78b..d37f871 100644
+--- c/src/device.c
++++ i/src/device.c
+@@ -6409,6 +6409,52 @@ static void register_gatt_services(struct btd_device *device)
+ 	device_add_gatt_services(device);
+ }
+ 
++/* Primary services of devices that never answer secondary service discovery */
++static struct queue *no_secondary_uuids;
++
++static void skip_secondary(void *data, void *user_data)
++{
++	bt_gatt_client_skip_secondary(user_data, data);
++}
++
++static bool uuid_equal(const void *data, const void *match_data)
++{
++	return !bt_uuid_cmp(data, match_data);
++}
++
++int btd_device_skip_gatt_secondary(const char *service_uuid)
++{
++	bt_uuid_t uuid;
++
++	if (bt_string_to_uuid(&uuid, service_uuid) < 0)
++		return -EINVAL;
++
++	if (!no_secondary_uuids)
++		no_secondary_uuids = queue_new();
++
++	if (queue_find(no_secondary_uuids, uuid_equal, &uuid))
++		return -EALREADY;
++
++	queue_push_tail(no_secondary_uuids, util_memdup(&uuid, sizeof(uuid)));
++
++	return 0;
++}
++
++void btd_device_unskip_gatt_secondary(const char *service_uuid)
++{
++	bt_uuid_t uuid;
++
++	if (bt_string_to_uuid(&uuid, service_uuid) < 0)
++		return;
++
++	free(queue_remove_if(no_secondary_uuids, uuid_equal, &uuid));
++
++	if (queue_isempty(no_secondary_uuids)) {
++		queue_destroy(no_secondary_uuids, NULL);
++		no_secondary_uuids = NULL;
++	}
++}
++
+ static void gatt_client_init(struct btd_device *device);
+ 
+ static void gatt_client_ready_cb(bool success, uint8_t att_ecode,
+@@ -6482,6 +6528,8 @@ static void gatt_client_init(struct btd_device *device)
+ 		return;
+ 	}
+ 
++	queue_foreach(no_secondary_uuids, skip_secondary, device->client);
++
+ 	bt_gatt_client_set_debug(device->client, gatt_debug, NULL, NULL);
+ 
+ 	/*
+diff --git c/src/device.h i/src/device.h
+index 6756cb3..f3e9717 100644
+--- c/src/device.h
++++ i/src/device.h
+@@ -246,6 +246,8 @@ typedef void (*bt_device_ad_func_t)(void *data, void *user_data);
+ 
+ void btd_device_foreach_ad(struct btd_device *dev, bt_device_ad_func_t func,
+ 							void *data);
++int btd_device_skip_gatt_secondary(const char *service_uuid);
++void btd_device_unskip_gatt_secondary(const char *service_uuid);
+ void btd_device_set_conn_param(struct btd_device *device, uint16_t min_interval,
+ 					uint16_t max_interval, uint16_t latency,
+ 					uint16_t timeout);
+diff --git c/src/shared/gatt-client.c i/src/shared/gatt-client.c
+index 836a59a..730a383 100644
+--- c/src/shared/gatt-client.c
++++ i/src/shared/gatt-client.c
+@@ -56,6 +56,9 @@ struct bt_gatt_client {
+ 	struct queue *ready_cbs;
+ 	struct queue *idle_cbs;
+ 
++	/* Primary services of servers that never answer for secondary ones */
++	struct queue *no_secondary_uuids;
++
+ 	bt_gatt_client_service_changed_callback_t svc_chngd_callback;
+ 	bt_gatt_client_destroy_func_t svc_chngd_destroy;
+ 	void *svc_chngd_data;
+@@ -1309,6 +1312,46 @@ done:
+ 	discovery_op_complete(op, success, att_ecode);
+ }
+ 
++static void find_no_secondary_service(struct gatt_db_attribute *attrib,
++							void *user_data)
++{
++	bool *found = user_data;
++
++	*found = true;
++}
++
++static bool match_service_uuid(const void *data, const void *match_data)
++{
++	bt_uuid_t uuid;
++
++	gatt_db_attribute_get_service_uuid(data, &uuid);
++
++	return !bt_uuid_cmp(&uuid, match_data);
++}
++
++/*
++ * Services found by this discovery are pending until it completes, and the
++ * database only lists active ones, so both have to be looked at.
++ */
++static bool has_no_secondary_service(struct discovery_op *op)
++{
++	struct bt_gatt_client *client = op->client;
++	const struct queue_entry *entry;
++	bool found = false;
++
++	for (entry = queue_get_entries(client->no_secondary_uuids);
++					entry && !found; entry = entry->next) {
++		if (queue_find(op->pending_svcs, match_service_uuid,
++								entry->data))
++			return true;
++
++		gatt_db_foreach_service(client->db, entry->data,
++					find_no_secondary_service, &found);
++	}
++
++	return found;
++}
++
+ static void discover_primary_cb(bool success, uint8_t att_ecode,
+ 						struct bt_gatt_result *result,
+ 						void *user_data)
+@@ -1356,6 +1399,16 @@ secondary:
+ 	if (queue_isempty(op->pending_svcs))
+ 		goto done;
+ 
++	/* Carry on as if the server had no secondary services */
++	if (has_no_secondary_service(op)) {
++		discovery_op_ref(op);
++		discover_secondary_cb(false,
++					BT_ATT_ERROR_UNSUPPORTED_GROUP_TYPE,
++					NULL, op);
++		discovery_op_unref(op);
++		return;
++	}
++
+ 	/* Discover secondary services */
+ 	client->discovery_req = bt_gatt_discover_secondary_services(client->att,
+ 						NULL, op->start, op->end,
+@@ -2323,6 +2376,7 @@ static void bt_gatt_client_free(struct bt_gatt_client *client)
+ 	queue_destroy(client->notify_list, notify_data_cleanup);
+ 
+ 	queue_destroy(client->ready_cbs, ready_destroy);
++	queue_destroy(client->no_secondary_uuids, free);
+ 	queue_destroy(client->idle_cbs, idle_destroy);
+ 
+ 	if (client->debug_destroy)
+@@ -2533,6 +2587,7 @@ static struct bt_gatt_client *gatt_client_new(struct gatt_db *db,
+ 	client->clones = queue_new();
+ 	client->ready_cbs = queue_new();
+ 	client->idle_cbs = queue_new();
++	client->no_secondary_uuids = queue_new();
+ 	client->long_write_queue = queue_new();
+ 	client->svc_chngd_queue = queue_new();
+ 	client->notify_list = queue_new();
+@@ -2591,6 +2646,16 @@ struct bt_gatt_client *bt_gatt_client_new(struct gatt_db *db,
+ 	return bt_gatt_client_ref(client);
+ }
+ 
++bool bt_gatt_client_skip_secondary(struct bt_gatt_client *client,
++						const bt_uuid_t *service_uuid)
++{
++	if (!client || !service_uuid)
++		return false;
++
++	return queue_push_tail(client->no_secondary_uuids,
++				util_memdup(service_uuid, sizeof(*service_uuid)));
++}
++
+ struct bt_gatt_client *bt_gatt_client_clone(struct bt_gatt_client *client)
+ {
+ 	struct bt_gatt_client *clone;
+diff --git c/src/shared/gatt-client.h i/src/shared/gatt-client.h
+index 0c5d118..0521d2d 100644
+--- c/src/shared/gatt-client.h
++++ i/src/shared/gatt-client.h
+@@ -20,6 +20,8 @@ struct bt_gatt_client *bt_gatt_client_new(struct gatt_db *db,
+ 							struct bt_att *att,
+ 							uint16_t mtu,
+ 							uint8_t features);
++bool bt_gatt_client_skip_secondary(struct bt_gatt_client *client,
++						const bt_uuid_t *service_uuid);
+ struct bt_gatt_client *bt_gatt_client_clone(struct bt_gatt_client *client);
+ 
+ struct bt_gatt_client *bt_gatt_client_ref(struct bt_gatt_client *client);
+diff --git c/unit/test-gatt.c i/unit/test-gatt.c
+index 6d6d0c7..35f6c2b 100644
+--- c/unit/test-gatt.c
++++ i/unit/test-gatt.c
+@@ -287,6 +287,11 @@ static bt_uuid_t uuid_16 = {
+ 	.value.u16 = 0x1800
+ };
+ 
++static bt_uuid_t uuid_heart_rate = {
++	.type = BT_UUID16,
++	.value.u16 = 0x180d
++};
++
+ static bt_uuid_t uuid_char_16 = {
+ 	.type = BT_UUID16,
+ 	.value.u16 = 0x2a0d
+@@ -687,6 +692,10 @@ static struct context *create_context(uint16_t mtu, gconstpointer data)
+ 							context->att, mtu, 0);
+ 		g_assert(context->client);
+ 
++		if (test_data->uuid)
++			g_assert(bt_gatt_client_skip_secondary(context->client,
++							test_data->uuid));
++
+ 		bt_gatt_client_set_debug(context->client, print_debug,
+ 						"bt_gatt_client:", NULL);
+ 
+@@ -2803,6 +2812,31 @@ int main(int argc, char *argv[])
+ 			service_db_1, NULL,
+ 			SERVICE_DATA_1_PDUS);
+ 
++	/* No request for secondary services once 0x180d has been found */
++	define_test("/robustness/skip-secondary", test_client, CLIENT,
++			&uuid_heart_rate, service_db_1, NULL,
++			CLIENT_INIT_PDUS,
++			raw_pdu(0x10, 0x01, 0x00, 0xff, 0xff, 0x00, 0x28),
++			raw_pdu(0x11, 0x06, 0x01, 0x00, 0x04, 0x00, 0x01, 0x18),
++			raw_pdu(0x10, 0x05, 0x00, 0xff, 0xff, 0x00, 0x28),
++			raw_pdu(0x11, 0x06, 0x05, 0x00, 0x08, 0x00, 0x0d, 0x18),
++			raw_pdu(0x10, 0x09, 0x00, 0xff, 0xff, 0x00, 0x28),
++			raw_pdu(0x01, 0x10, 0x09, 0x00, 0x0a),
++			raw_pdu(0x08, 0x01, 0x00, 0x08, 0x00, 0x02, 0x28),
++			raw_pdu(0x01, 0x08, 0x01, 0x00, 0x0a),
++			raw_pdu(0x08, 0x01, 0x00, 0x08, 0x00, 0x03, 0x28),
++			raw_pdu(0x09, 0x07, 0x02, 0x00, 0x02, 0x03, 0x00, 0x00,
++				0x2a),
++			raw_pdu(0x08, 0x03, 0x00, 0x08, 0x00, 0x03, 0x28),
++			raw_pdu(0x09, 0x07, 0x06, 0x00, 0x0a, 0x07, 0x00, 0x29,
++				0x2a),
++			raw_pdu(0x08, 0x07, 0x00, 0x08, 0x00, 0x03, 0x28),
++			raw_pdu(0x01, 0x08, 0x07, 0x00, 0x0a),
++			raw_pdu(0x04, 0x04, 0x00, 0x04, 0x00),
++			raw_pdu(0x05, 0x01, 0x04, 0x00, 0x01, 0x29),
++			raw_pdu(0x04, 0x08, 0x00, 0x08, 0x00),
++			raw_pdu(0x05, 0x01, 0x08, 0x00, 0x01, 0x29));
++
+ 	define_test_client("/TP/GAD/CL/BV-06-C/client-2", test_client,
+ 			service_db_2, NULL,
+ 			SERVICE_DATA_2_PDUS);

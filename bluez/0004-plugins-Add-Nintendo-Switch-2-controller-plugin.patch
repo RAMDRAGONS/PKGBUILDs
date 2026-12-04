@@ -1,0 +1,888 @@
+diff --git c/Makefile.plugins w/Makefile.plugins
+index 74b09cc..6f78f46 100644
+--- c/Makefile.plugins
++++ w/Makefile.plugins
+@@ -8,6 +8,9 @@ builtin_sources += plugins/autopair.c
+ builtin_modules += policy
+ builtin_sources += plugins/policy.c
+ 
++builtin_modules += switch2
++builtin_sources += plugins/switch2.c
++
+ builtin_sources += profiles/audio/media.h profiles/audio/media.c \
+ 			profiles/audio/transport.h profiles/audio/transport.c \
+ 			profiles/audio/player.h profiles/audio/player.c
+diff --git c/plugins/switch2.c w/plugins/switch2.c
+new file mode 100644
+index 0000000..5e6c4a5
+--- /dev/null
++++ w/plugins/switch2.c
+@@ -0,0 +1,868 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ *
++ *  BlueZ - Bluetooth protocol stack for Linux
++ *
++ *  Nintendo Switch 2 controllers
++ *
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <linux/uhid.h>
++
++#include <glib.h>
++
++#include "bluetooth/bluetooth.h"
++#include "bluetooth/mgmt.h"
++#include "bluetooth/uuid.h"
++
++#include "src/shared/util.h"
++#include "src/shared/ad.h"
++#include "src/shared/att.h"
++#include "src/shared/queue.h"
++#include "src/shared/gatt-db.h"
++#include "src/shared/gatt-client.h"
++#include "src/shared/uhid.h"
++#include "src/plugin.h"
++#include "src/adapter.h"
++#include "src/device.h"
++#include "src/profile.h"
++#include "src/service.h"
++#include "src/log.h"
++
++/*
++ * The controllers have their own GATT service instead of HID over GATT. Each
++ * characteristic is passed through a uhid report, and the kernel's
++ * hid-nintendo driver runs the controller like it does over USB.
++ */
++#define SWITCH2_SERVICE_UUID	"ab7de9be-89fe-49ad-828f-118f09df7fd0"
++#define SWITCH2_COMMAND_UUID	"649d4ac9-8eb7-4e6c-af44-1ea54fe5f005"
++#define SWITCH2_REPLY_UUID	"c765a961-d9d8-4d36-a20a-5315b111836a"
++#define SWITCH2_FW_UPDATE_UUID	"4147423d-fdae-4df7-a4f7-d23e5df59f8d"
++#define SWITCH2_FW_REPLY_UUID	"d3bd69d2-841c-4241-ab15-f86f406d2a80"
++#define SWITCH2_RATE_UUID	"679d5510-5a24-4dee-9557-95df80486ecb"
++
++#define NINTENDO_VID		0x057e
++#define NINTENDO_COMPANY_ID	0x0553
++
++/* Report IDs shared with hid-nintendo */
++#define REPORT_COMMAND		0x10
++#define REPORT_REPLY		0x11
++#define REPORT_INPUT_RATE	0x20
++#define REPORT_INPUT_ENABLE	0x21
++#define REPORT_BONDED		0x22
++#define REPORT_STORE_KEY	0x23
++#define REPORT_PAIRING_FAILED	0x24
++
++#define LTK_SIZE		16
++
++/* 7.5 ms, the shortest interval Bluetooth allows */
++#define CONN_INTERVAL		0x0006
++/* Linux's default supervision timeout */
++#define CONN_TIMEOUT		0x002a
++
++struct switch2_type {
++	uint16_t product;
++	/* What the controller reports once connected, if known */
++	const char *name;
++	const char *input_uuid;
++	uint8_t input_report;
++	const char *output_uuid;
++	uint8_t output_report;
++	/* Rumble and commands, with the commands' replies on another one */
++	const char *command_uuid;
++	const char *command_reply_uuid;
++};
++
++static const struct switch2_type switch2_types[] = {
++	{
++		.product = 0x2067,
++		.name = "Joy-Con 2 (L)",
++		.input_uuid = "cc1bbbb5-7354-4d32-a716-a81cb241a32a",
++		.input_report = 0x07,
++		.output_uuid = "289326cb-a471-485d-a8f4-240c14f18241",
++		.output_report = 0x01,
++		.command_uuid = "ce49a830-dced-48ae-931e-c8cf88aadbea",
++		.command_reply_uuid = "63a3810f-aec7-474b-9010-3d52403cb996",
++	},
++	{
++		.product = 0x2066,
++		.name = "Joy-Con 2 (R)",
++		.input_uuid = "d5a9e01e-2ffc-4cca-b20c-8b67142bf442",
++		.input_report = 0x08,
++		.output_uuid = "fa19b0fb-cd1f-46a7-84a1-bbb09e00c149",
++		.output_report = 0x01,
++		.command_uuid = "65a724b3-f1e7-4a61-8078-a342376b27ff",
++		.command_reply_uuid = "640ca58e-0e88-410c-a7f3-426faf2b690b",
++	},
++	{
++		.product = 0x2069,
++		.name = "Nintendo Switch 2 Pro Controller",
++		.input_uuid = "7492866c-ec3e-4619-8258-32755ffcc0f8",
++		.input_report = 0x09,
++		.output_uuid = "cc483f51-9258-427d-a939-630c31f72b05",
++		.output_report = 0x02,
++		.command_uuid = "3dacbc7e-6955-40b5-8eaf-6f9809e8b379",
++		.command_reply_uuid = "506d9f7d-4278-4e95-a549-326ba77657e0",
++	},
++	{
++		.product = 0x2073,
++		.input_uuid = "8261cba1-9435-420c-84d6-f0c75a2c8e4d",
++		.input_report = 0x0a,
++		.output_uuid = "3f8fb670-ab25-45bf-b540-38c72834d064",
++		.output_report = 0x03,
++		.command_uuid = "af95885e-44b3-4a24-9cf0-483cc129469a",
++		.command_reply_uuid = "46f6ad29-cdaf-4569-a2fe-339020b94604",
++	},
++};
++
++#define VENDOR_REPORT(type, id, count) \
++	0x85, (id), 0x95, (count), 0x09, 0x01, (type), 0x02
++
++#define INPUT(id, count)	VENDOR_REPORT(0x81, id, count)
++#define OUTPUT(id, count)	VENDOR_REPORT(0x91, id, count)
++#define FEATURE(id, count)	VENDOR_REPORT(0xb1, id, count)
++
++/* The driver parses the reports itself, so this only declares their IDs */
++static const uint8_t switch2_report_map[] = {
++	0x06, 0x00, 0xff,	/* Usage Page (Vendor Defined 0xFF00) */
++	0x09, 0x01,		/* Usage (0x01) */
++	0xa1, 0x01,		/* Collection (Application) */
++	0x15, 0x00,		/*   Logical Minimum (0) */
++	0x26, 0xff, 0x00,	/*   Logical Maximum (255) */
++	0x75, 0x08,		/*   Report Size (8) */
++	INPUT(0x05, 63),
++	INPUT(0x07, 63),
++	INPUT(0x08, 63),
++	INPUT(0x09, 63),
++	INPUT(0x0a, 63),
++	INPUT(REPORT_COMMAND, 255),
++	INPUT(REPORT_REPLY, 255),
++	OUTPUT(0x01, 41),
++	OUTPUT(0x02, 41),
++	OUTPUT(0x03, 41),
++	OUTPUT(REPORT_COMMAND, 255),
++	FEATURE(REPORT_INPUT_RATE, 2),
++	FEATURE(REPORT_INPUT_ENABLE, 1),
++	FEATURE(REPORT_BONDED, 1),
++	FEATURE(REPORT_STORE_KEY, LTK_SIZE),
++	FEATURE(REPORT_PAIRING_FAILED, 1),
++	0xc0,			/* End Collection */
++};
++
++struct switch2_chrc {
++	uint16_t handle;
++	uint16_t ccc_handle;
++	uint16_t rate_handle;
++	unsigned int notify_id;
++};
++
++struct switch2 {
++	struct btd_device *device;
++	struct btd_service *service;
++	struct gatt_db *db;
++	struct bt_gatt_client *client;
++	struct bt_uhid *uhid;
++	const struct switch2_type *type;
++
++	/* SET_REPORT answered once input notifications are enabled */
++	uint32_t input_enable_id;
++	unsigned int rate_write_id;
++
++	/* The kernel driver gave up on pairing for this uhid device */
++	bool pairing_failed;
++
++	struct gatt_db_attribute *service_attr;
++	struct switch2_chrc input;
++	struct switch2_chrc output;
++	struct switch2_chrc command;
++	struct switch2_chrc command_reply;
++	struct switch2_chrc basic_command;
++	struct switch2_chrc reply;
++	struct switch2_chrc fw_update;
++	struct switch2_chrc fw_reply;
++};
++
++struct switch2_request {
++	struct switch2 *dev;
++	uint32_t id;
++};
++
++static bool uuid_matches(const bt_uuid_t *uuid, const char *str)
++{
++	bt_uuid_t other;
++
++	if (bt_string_to_uuid(&other, str) < 0)
++		return false;
++
++	return !bt_uuid_cmp(uuid, &other);
++}
++
++static void find_descriptor(struct gatt_db_attribute *attr, void *user_data)
++{
++	struct switch2_chrc *chrc = user_data;
++	const bt_uuid_t *type = gatt_db_attribute_get_type(attr);
++	bt_uuid_t ccc;
++
++	bt_uuid16_create(&ccc, GATT_CLIENT_CHARAC_CFG_UUID);
++
++	if (!bt_uuid_cmp(type, &ccc))
++		chrc->ccc_handle = gatt_db_attribute_get_handle(attr);
++	else if (uuid_matches(type, SWITCH2_RATE_UUID))
++		chrc->rate_handle = gatt_db_attribute_get_handle(attr);
++}
++
++static void set_chrc(struct switch2_chrc *chrc, struct gatt_db_attribute *attr,
++							uint16_t value_handle)
++{
++	chrc->handle = value_handle;
++	gatt_db_service_foreach_desc(attr, find_descriptor, chrc);
++}
++
++static void find_type(struct gatt_db_attribute *attr, void *user_data)
++{
++	struct switch2 *dev = user_data;
++	bt_uuid_t uuid;
++	size_t i;
++
++	if (dev->type)
++		return;
++
++	if (!gatt_db_attribute_get_char_data(attr, NULL, NULL, NULL, NULL,
++								&uuid))
++		return;
++
++	for (i = 0; i < G_N_ELEMENTS(switch2_types); i++) {
++		if (uuid_matches(&uuid, switch2_types[i].input_uuid)) {
++			dev->type = &switch2_types[i];
++			return;
++		}
++	}
++}
++
++static void find_characteristic(struct gatt_db_attribute *attr,
++								void *user_data)
++{
++	struct switch2 *dev = user_data;
++	const struct switch2_type *type = dev->type;
++	uint16_t value_handle;
++	bt_uuid_t uuid;
++
++	if (!gatt_db_attribute_get_char_data(attr, NULL, &value_handle, NULL,
++								NULL, &uuid))
++		return;
++
++	if (uuid_matches(&uuid, type->input_uuid))
++		set_chrc(&dev->input, attr, value_handle);
++	else if (uuid_matches(&uuid, type->output_uuid))
++		set_chrc(&dev->output, attr, value_handle);
++	else if (uuid_matches(&uuid, type->command_uuid))
++		set_chrc(&dev->command, attr, value_handle);
++	else if (uuid_matches(&uuid, type->command_reply_uuid))
++		set_chrc(&dev->command_reply, attr, value_handle);
++	else if (uuid_matches(&uuid, SWITCH2_COMMAND_UUID))
++		set_chrc(&dev->basic_command, attr, value_handle);
++	else if (uuid_matches(&uuid, SWITCH2_REPLY_UUID))
++		set_chrc(&dev->reply, attr, value_handle);
++	else if (uuid_matches(&uuid, SWITCH2_FW_UPDATE_UUID))
++		set_chrc(&dev->fw_update, attr, value_handle);
++	else if (uuid_matches(&uuid, SWITCH2_FW_REPLY_UUID))
++		set_chrc(&dev->fw_reply, attr, value_handle);
++}
++
++static void foreach_service(struct gatt_db_attribute *attr, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	if (!dev->service_attr)
++		dev->service_attr = attr;
++}
++
++static void unregister_notify(struct switch2 *dev, struct switch2_chrc *chrc)
++{
++	if (!chrc->notify_id)
++		return;
++
++	bt_gatt_client_unregister_notify(dev->client, chrc->notify_id);
++	chrc->notify_id = 0;
++}
++
++/* Also drops what answers or feeds the uhid device's requests */
++static void destroy_uhid(struct switch2 *dev)
++{
++	if (dev->uhid) {
++		bt_uhid_unregister_all(dev->uhid);
++		bt_uhid_destroy(dev->uhid, true);
++		bt_uhid_unref(dev->uhid);
++		dev->uhid = NULL;
++	}
++
++	if (dev->client) {
++		unregister_notify(dev, &dev->input);
++		if (dev->rate_write_id)
++			bt_gatt_client_cancel(dev->client, dev->rate_write_id);
++	}
++
++	dev->rate_write_id = 0;
++	dev->input_enable_id = 0;
++	dev->pairing_failed = false;
++}
++
++static void switch2_reset(struct switch2 *dev)
++{
++	destroy_uhid(dev);
++
++	if (dev->client) {
++		unregister_notify(dev, &dev->reply);
++		unregister_notify(dev, &dev->command_reply);
++		unregister_notify(dev, &dev->fw_reply);
++		bt_gatt_client_cancel_all(dev->client);
++		bt_gatt_client_unref(dev->client);
++		dev->client = NULL;
++	}
++
++	gatt_db_unref(dev->db);
++	dev->db = NULL;
++
++	dev->type = NULL;
++	dev->service_attr = NULL;
++	memset(&dev->input, 0, sizeof(dev->input));
++	memset(&dev->output, 0, sizeof(dev->output));
++	memset(&dev->command, 0, sizeof(dev->command));
++	memset(&dev->command_reply, 0, sizeof(dev->command_reply));
++	memset(&dev->basic_command, 0, sizeof(dev->basic_command));
++	memset(&dev->reply, 0, sizeof(dev->reply));
++	memset(&dev->fw_update, 0, sizeof(dev->fw_update));
++	memset(&dev->fw_reply, 0, sizeof(dev->fw_reply));
++}
++
++static void input_notify(uint16_t value_handle, const uint8_t *value,
++					uint16_t length, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	bt_uhid_input(dev->uhid, dev->type->input_report, value, length);
++}
++
++static void command_reply_notify(uint16_t value_handle, const uint8_t *value,
++					uint16_t length, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	bt_uhid_input(dev->uhid, REPORT_COMMAND, value, length);
++}
++
++static void reply_notify(uint16_t value_handle, const uint8_t *value,
++					uint16_t length, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	bt_uhid_input(dev->uhid, REPORT_REPLY, value, length);
++}
++
++/* Consoles take these notifications, but firmware updates aren't supported */
++static void fw_reply_notify(uint16_t value_handle, const uint8_t *value,
++					uint16_t length, void *user_data)
++{
++}
++
++static void write_output(struct switch2 *dev, uint16_t handle,
++					const uint8_t *data, uint16_t size)
++{
++	uint8_t *value;
++
++	if (!handle || !size)
++		return;
++
++	/* The report ID's place holds a zero, as consoles write */
++	value = util_memdup(data, size);
++	value[0] = 0x00;
++	bt_gatt_client_write_without_response(dev->client, handle, false,
++								value, size);
++	free(value);
++}
++
++static void uhid_output(struct uhid_event *ev, void *user_data)
++{
++	struct switch2 *dev = user_data;
++	struct uhid_output_req *req = &ev->u.output;
++
++	if (!dev->client || !req->size)
++		return;
++
++	if (req->data[0] == dev->type->output_report)
++		write_output(dev, dev->output.handle, req->data, req->size);
++	else if (req->data[0] == REPORT_COMMAND)
++		write_output(dev, dev->command.handle, req->data, req->size);
++	else
++		DBG("Unexpected output report 0x%02x", req->data[0]);
++}
++
++static struct switch2_request *new_request(struct switch2 *dev, uint32_t id)
++{
++	struct switch2_request *req = new0(struct switch2_request, 1);
++
++	req->dev = dev;
++	req->id = id;
++
++	return req;
++}
++
++static void set_report_written(bool success, uint8_t att_ecode,
++							void *user_data)
++{
++	struct switch2_request *req = user_data;
++
++	req->dev->rate_write_id = 0;
++	bt_uhid_set_report_reply(req->dev->uhid, req->id,
++						success ? 0 : EIO);
++}
++
++static void input_registered(uint16_t att_ecode, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	bt_uhid_set_report_reply(dev->uhid, dev->input_enable_id,
++						att_ecode ? EIO : 0);
++}
++
++static int set_input_rate(struct switch2 *dev, uint32_t id,
++					const uint8_t *data, uint16_t size)
++{
++	struct switch2_request *req;
++
++	if (size != 2 || !dev->input.rate_handle)
++		return -EINVAL;
++
++	req = new_request(dev, id);
++	dev->rate_write_id = bt_gatt_client_write_value(dev->client,
++					dev->input.rate_handle, data, size,
++					set_report_written, req, free);
++	if (!dev->rate_write_id) {
++		free(req);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int enable_input(struct switch2 *dev, uint32_t id)
++{
++	if (dev->input.notify_id)
++		return -EALREADY;
++
++	dev->input_enable_id = id;
++	dev->input.notify_id = bt_gatt_client_register_notify(dev->client,
++						dev->input.handle,
++						input_registered,
++						input_notify, dev, NULL);
++	if (!dev->input.notify_id)
++		return -EIO;
++
++	return 0;
++}
++
++static int store_key(struct switch2 *dev, const uint8_t *data, uint16_t size)
++{
++	struct btd_adapter *adapter = device_get_adapter(dev->device);
++
++	if (size != LTK_SIZE)
++		return -EINVAL;
++
++	return btd_adapter_store_ltk(adapter, dev->device, data,
++					MGMT_LTK_UNAUTHENTICATED, LTK_SIZE);
++}
++
++static void uhid_set_report(struct uhid_event *ev, void *user_data)
++{
++	struct switch2 *dev = user_data;
++	struct uhid_set_report_req *req = &ev->u.set_report;
++	const uint8_t *data = req->data + 1;
++	uint16_t size = req->size ? req->size - 1 : 0;
++	int err;
++
++	if (!dev->client || req->rtype != UHID_FEATURE_REPORT || !req->size) {
++		bt_uhid_set_report_reply(dev->uhid, req->id, EINVAL);
++		return;
++	}
++
++	switch (req->rnum) {
++	case REPORT_INPUT_RATE:
++		err = set_input_rate(dev, req->id, data, size);
++		break;
++	case REPORT_INPUT_ENABLE:
++		err = enable_input(dev, req->id);
++		break;
++	case REPORT_STORE_KEY:
++		err = store_key(dev, data, size);
++		bt_uhid_set_report_reply(dev->uhid, req->id, -err);
++		return;
++	case REPORT_PAIRING_FAILED:
++		dev->pairing_failed = true;
++		bt_uhid_set_report_reply(dev->uhid, req->id, 0);
++		/* Disconnects, as for any other failed Pair() */
++		if (device_is_bonding(dev->device, NULL))
++			device_bonding_complete(dev->device,
++					btd_device_get_bdaddr_type(dev->device),
++					MGMT_STATUS_AUTH_FAILED);
++		return;
++	default:
++		err = -EINVAL;
++		break;
++	}
++
++	if (err)
++		bt_uhid_set_report_reply(dev->uhid, req->id, -err);
++}
++
++static void uhid_get_report(struct uhid_event *ev, void *user_data)
++{
++	struct switch2 *dev = user_data;
++	struct uhid_get_report_req *req = &ev->u.get_report;
++	uint8_t bonded;
++
++	if (req->rtype != UHID_FEATURE_REPORT || req->rnum != REPORT_BONDED) {
++		bt_uhid_get_report_reply(dev->uhid, req->id, req->rnum, EINVAL,
++								NULL, 0);
++		return;
++	}
++
++	bonded = device_is_bonded(dev->device,
++				btd_device_get_bdaddr_type(dev->device));
++	bt_uhid_get_report_reply(dev->uhid, req->id, req->rnum, 0, &bonded,
++							sizeof(bonded));
++}
++
++static int create_uhid(struct switch2 *dev)
++{
++	struct btd_adapter *adapter = device_get_adapter(dev->device);
++	bdaddr_t src, dst;
++	char name[248];
++	int err;
++
++	dev->uhid = bt_uhid_new_default();
++	if (!dev->uhid)
++		return -EIO;
++
++	bt_uhid_register(dev->uhid, UHID_OUTPUT, uhid_output, dev);
++	bt_uhid_register(dev->uhid, UHID_SET_REPORT, uhid_set_report, dev);
++	bt_uhid_register(dev->uhid, UHID_GET_REPORT, uhid_get_report, dev);
++
++	device_get_name(dev->device, name, sizeof(name));
++	bacpy(&src, btd_adapter_get_address(adapter));
++	bacpy(&dst, device_get_address(dev->device));
++
++	err = bt_uhid_create(dev->uhid, name, &src, &dst, NINTENDO_VID,
++				dev->type->product, 0, 0, BT_UHID_NONE,
++				(void *) switch2_report_map,
++				sizeof(switch2_report_map));
++	if (err < 0) {
++		error("switch2: unable to create uhid device: %s",
++							strerror(-err));
++		return err;
++	}
++
++	return 0;
++}
++
++static void setup_finished(struct switch2 *dev, int err)
++{
++	if (!err)
++		err = create_uhid(dev);
++
++	if (err) {
++		switch2_reset(dev);
++		if (device_is_bonding(dev->device, NULL))
++			device_bonding_complete(dev->device,
++					btd_device_get_bdaddr_type(dev->device),
++					MGMT_STATUS_FAILED);
++	}
++
++	btd_service_connecting_complete(dev->service, err);
++}
++
++static void enable_notifications(struct switch2 *dev);
++
++static void reply_registered(uint16_t att_ecode, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	if (att_ecode) {
++		error("switch2: unable to enable reply notifications: 0x%02x",
++								att_ecode);
++		setup_finished(dev, -EIO);
++		return;
++	}
++
++	enable_notifications(dev);
++}
++
++static bool register_reply(struct switch2 *dev, struct switch2_chrc *chrc,
++				bt_gatt_client_notify_callback_t notify)
++{
++	chrc->notify_id = bt_gatt_client_register_notify(dev->client,
++						chrc->handle, reply_registered,
++						notify, dev, NULL);
++	return chrc->notify_id != 0;
++}
++
++/*
++ * Consoles take the replies to each of the three characteristics that
++ * commands can be written to, one after another, before sending commands.
++ */
++static void enable_notifications(struct switch2 *dev)
++{
++	if (dev->basic_command.handle && dev->reply.handle &&
++						!dev->reply.notify_id) {
++		if (!register_reply(dev, &dev->reply, reply_notify))
++			setup_finished(dev, -EIO);
++		return;
++	}
++
++	if (dev->command.handle && dev->command_reply.handle &&
++					!dev->command_reply.notify_id) {
++		if (!register_reply(dev, &dev->command_reply,
++							command_reply_notify))
++			setup_finished(dev, -EIO);
++		return;
++	}
++
++	if (dev->fw_update.handle && dev->fw_reply.handle &&
++						!dev->fw_reply.notify_id) {
++		if (!register_reply(dev, &dev->fw_reply, fw_reply_notify))
++			setup_finished(dev, -EIO);
++		return;
++	}
++
++	setup_finished(dev, 0);
++}
++
++static int switch2_accept(struct btd_service *service)
++{
++	struct btd_device *device = btd_service_get_device(service);
++	struct switch2 *dev = btd_service_get_user_data(service);
++	struct gatt_db *db = btd_device_get_gatt_db(device);
++	struct bt_gatt_client *client = btd_device_get_gatt_client(device);
++	bt_uuid_t uuid;
++
++	if (!client)
++		return -ENOTCONN;
++
++	switch2_reset(dev);
++
++	dev->db = gatt_db_ref(db);
++	dev->client = bt_gatt_client_clone(client);
++
++	bt_string_to_uuid(&uuid, SWITCH2_SERVICE_UUID);
++	gatt_db_foreach_service(db, &uuid, foreach_service, dev);
++	if (!dev->service_attr)
++		goto fail;
++
++	gatt_db_service_foreach_char(dev->service_attr, find_type, dev);
++	if (!dev->type) {
++		error("switch2: unknown controller type");
++		goto fail;
++	}
++
++	gatt_db_service_foreach_char(dev->service_attr, find_characteristic,
++									dev);
++	if (!dev->input.handle || !dev->output.handle ||
++						!dev->command.handle ||
++						!dev->command_reply.handle) {
++		error("switch2: controller is missing characteristics");
++		goto fail;
++	}
++
++	/* Consoles pick a shorter interval with a vendor command */
++	btd_device_set_conn_param(device, CONN_INTERVAL, CONN_INTERVAL, 0,
++								CONN_TIMEOUT);
++
++	enable_notifications(dev);
++
++	return 0;
++
++fail:
++	switch2_reset(dev);
++	return -EINVAL;
++}
++
++static int switch2_disconnect(struct btd_service *service)
++{
++	struct switch2 *dev = btd_service_get_user_data(service);
++
++	switch2_reset(dev);
++	btd_service_disconnecting_complete(service, 0);
++
++	return 0;
++}
++
++/*
++ * The kernel driver pairs every unbonded controller when its uhid device is
++ * created, so a connected one is either still pairing or needs a new device.
++ */
++static int switch2_bond(struct btd_device *device, void *user_data)
++{
++	struct switch2 *dev = user_data;
++
++	if (!dev->pairing_failed)
++		return 0;
++
++	destroy_uhid(dev);
++
++	return create_uhid(dev);
++}
++
++/* Advertisements carry the USB vendor and product IDs after three bytes */
++static const struct switch2_type *advertised_type(uint16_t company,
++					const uint8_t *data, size_t len)
++{
++	uint16_t product;
++	size_t i;
++
++	if (company != NINTENDO_COMPANY_ID || len < 7 ||
++					get_le16(&data[3]) != NINTENDO_VID)
++		return NULL;
++
++	product = get_le16(&data[5]);
++	for (i = 0; i < ARRAY_SIZE(switch2_types); i++)
++		if (switch2_types[i].product == product)
++			return &switch2_types[i];
++
++	return NULL;
++}
++
++static void match_advertisement(void *data, void *user_data)
++{
++	const struct bt_ad_manufacturer_data *mfr = data;
++	bool *found = user_data;
++
++	if (advertised_type(mfr->manufacturer_id, mfr->data, mfr->len))
++		*found = true;
++}
++
++static bool switch2_match(struct btd_device *device)
++{
++	bool found = false;
++
++	btd_device_foreach_manufacturer_data(device, match_advertisement,
++								&found);
++
++	return found;
++}
++
++/* The controllers only report their names once connected */
++static void name_from_advertisement(struct btd_adapter *adapter,
++					struct btd_device *device,
++					uint16_t company, const uint8_t *data,
++					uint8_t len)
++{
++	const struct switch2_type *type = advertised_type(company, data, len);
++
++	if (type && type->name && !device_name_known(device))
++		btd_device_set_name(device, type->name);
++}
++
++static int switch2_adapter_probe(struct btd_adapter *adapter)
++{
++	btd_adapter_register_msd_cb(adapter, name_from_advertisement);
++
++	return 0;
++}
++
++static void switch2_adapter_remove(struct btd_adapter *adapter)
++{
++	btd_adapter_unregister_msd_cb(adapter, name_from_advertisement);
++}
++
++static struct btd_adapter_driver switch2_adapter_driver = {
++	.name	= "switch2",
++	.probe	= switch2_adapter_probe,
++	.remove	= switch2_adapter_remove,
++};
++
++static int switch2_probe(struct btd_service *service)
++{
++	struct btd_device *device = btd_service_get_device(service);
++	struct switch2 *dev;
++
++	dev = new0(struct switch2, 1);
++	dev->device = btd_device_ref(device);
++	dev->service = service;
++	btd_service_set_user_data(service, dev);
++
++	btd_device_set_external_bonding(device, switch2_bond, dev);
++
++	return 0;
++}
++
++static void switch2_remove(struct btd_service *service)
++{
++	struct switch2 *dev = btd_service_get_user_data(service);
++
++	switch2_reset(dev);
++	btd_device_set_external_bonding(dev->device, NULL, NULL);
++	btd_device_unref(dev->device);
++	free(dev);
++}
++
++static struct btd_profile switch2_profile = {
++	.name		= "switch2",
++	.bearer		= BTD_PROFILE_BEARER_LE,
++	.remote_uuid	= SWITCH2_SERVICE_UUID,
++	.device_probe	= switch2_probe,
++	.device_remove	= switch2_remove,
++	.accept		= switch2_accept,
++	.disconnect	= switch2_disconnect,
++	.auto_connect	= true,
++};
++
++static int switch2_init(void)
++{
++	int err;
++
++	/* The controllers never reply when asked for secondary services */
++	err = btd_device_skip_gatt_secondary(SWITCH2_SERVICE_UUID);
++	if (err < 0)
++		return err;
++
++	err = btd_device_add_external_bonding_match(switch2_match);
++	if (err < 0)
++		goto unskip;
++
++	err = btd_profile_register(&switch2_profile);
++	if (err < 0)
++		goto remove_match;
++
++	err = btd_register_adapter_driver(&switch2_adapter_driver);
++	if (err < 0)
++		goto unregister_profile;
++
++	return 0;
++
++unregister_profile:
++	btd_profile_unregister(&switch2_profile);
++remove_match:
++	btd_device_remove_external_bonding_match(switch2_match);
++unskip:
++	btd_device_unskip_gatt_secondary(SWITCH2_SERVICE_UUID);
++	return err;
++}
++
++static void switch2_exit(void)
++{
++	btd_unregister_adapter_driver(&switch2_adapter_driver);
++	btd_profile_unregister(&switch2_profile);
++	btd_device_remove_external_bonding_match(switch2_match);
++	btd_device_unskip_gatt_secondary(SWITCH2_SERVICE_UUID);
++}
++
++BLUETOOTH_PLUGIN_DEFINE(switch2, VERSION, BLUETOOTH_PLUGIN_PRIORITY_DEFAULT,
++						switch2_init, switch2_exit)
