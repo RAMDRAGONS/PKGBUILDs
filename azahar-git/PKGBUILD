@@ -2,7 +2,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 _pkgbase=azahar
 pkgname=("$_pkgbase-git")
-pkgver=2127.0.1.r20.g3625aa0
+pkgver=2127.0.1.r33.gd114a54
 pkgrel=1
 pkgdesc="Nintendo 3DS emulator based on Citra"
 arch=('x86_64')
@@ -65,6 +65,7 @@ source=(
 	"xbyak::git+https://github.com/herumi/xbyak.git"
 	"xxhash::git+https://github.com/Cyan4973/xxHash.git"
 	"ffmpeg.patch"
+	"vulkan-portability-subset.patch"
 )
 b2sums=(
 	'SKIP'
@@ -82,6 +83,7 @@ b2sums=(
 	'SKIP'
 	'SKIP'
 	'3f0a5ae5bddd6be6f05f7f9c1998989efc7238d2426aefe9fbadd6b9584ba95ff2fcd49099dc505512280ede4b4e163a135b04c75c47687850e3c92df4904592'
+	'9ebd02c4b206df48b7141a92073242d0f922cb7af1b9da83f597c28d2972d90038afbf6a8961fa74bbdda9b09f1d73b033309fa96d822e1c8867d4235b0377c8'
 )
 
 pkgver() {
@@ -119,6 +121,8 @@ prepare() {
 	sed -i 's/find_package(FFmpeg 59/find_package(FFmpeg/' CMakeLists.txt
 	# fix compatibility with FFmpeg 8+ / 9+
 	patch -Np1 -i "$srcdir/ffmpeg.patch"
+	# guard removed VK_KHR_portability_subset extension for newer vulkan-headers
+	patch -Np1 -i "$srcdir/vulkan-portability-subset.patch"
 }
 
 build() {

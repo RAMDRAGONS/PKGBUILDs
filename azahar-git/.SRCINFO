@@ -1,6 +1,6 @@
 pkgbase = azahar-git
 	pkgdesc = Nintendo 3DS emulator based on Citra
-	pkgver = 2127.0.1.r20.g3625aa0
+	pkgver = 2127.0.1.r33.gd114a54
 	pkgrel = 1
 	url = https://azahar-emu.org/
 	arch = x86_64
@@ -57,6 +57,7 @@ pkgbase = azahar-git
 	source = xbyak::git+https://github.com/herumi/xbyak.git
 	source = xxhash::git+https://github.com/Cyan4973/xxHash.git
 	source = ffmpeg.patch
+	source = vulkan-portability-subset.patch
 	b2sums = SKIP
 	b2sums = SKIP
 	b2sums = SKIP
@@ -72,6 +73,7 @@ pkgbase = azahar-git
 	b2sums = SKIP
 	b2sums = SKIP
 	b2sums = 3f0a5ae5bddd6be6f05f7f9c1998989efc7238d2426aefe9fbadd6b9584ba95ff2fcd49099dc505512280ede4b4e163a135b04c75c47687850e3c92df4904592
+	b2sums = 9ebd02c4b206df48b7141a92073242d0f922cb7af1b9da83f597c28d2972d90038afbf6a8961fa74bbdda9b09f1d73b033309fa96d822e1c8867d4235b0377c8
 
 pkgname = azahar-git
 	depends = crypto++
@@ -102,5 +104,5 @@ pkgname = azahar-git
 	depends = qt6-base
 	depends = qt6-multimedia
 	depends = sdl2
-	provides = azahar=2127.0.1.r20.g3625aa0
+	provides = azahar=2127.0.1.r33.gd114a54
 	conflicts = azahar
