@@ -1,0 +1,73 @@
+diff --git a/src/xenia/ui/vulkan/vulkan_device.cc b/src/xenia/ui/vulkan/vulkan_device.cc
+index 80d995740..3009e0219 100644
+--- a/src/xenia/ui/vulkan/vulkan_device.cc
++++ b/src/xenia/ui/vulkan/vulkan_device.cc
+@@ -137,12 +137,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   request_promoted_extension("VK_" #name, major, minor,           \
+                              &ext_##major##_##minor##_##name);
+ 
++#ifdef VK_KHR_portability_subset
+   bool ext_KHR_portability_subset = false;
++#endif
+   bool ext_1_2_KHR_driver_properties = false;
+   if (get_physical_device_properties2_supported) {
++#ifdef VK_KHR_portability_subset
+     // #164. Must be enabled according to the specification if the physical
+     // device is a portability subset one.
+     XE_UI_VULKAN_LOCAL_EXTENSION(KHR_portability_subset)
++#endif
+     // #197
+     XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_driver_properties, 1, 2)
+   }
+@@ -299,10 +303,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   VulkanFeatures<VkPhysicalDeviceVulkan13Features,
+                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES>
+       features_1_3;
++#ifdef VK_KHR_portability_subset
+   VulkanFeatures<
+       VkPhysicalDevicePortabilitySubsetFeaturesKHR,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR>
+       features_KHR_portability_subset;
++#endif
+   VkPhysicalDeviceDriverPropertiesKHR properties_1_2_KHR_driver_properties = {
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+   VkPhysicalDeviceSampleLocationsPropertiesEXT properties_EXT_sample_locations =
+@@ -350,10 +356,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+             supported_features_2, device_create_info);
+       }
+     }
++#ifdef VK_KHR_portability_subset
+     if (ext_KHR_portability_subset) {
+       features_KHR_portability_subset.Link(supported_features_2,
+                                            device_create_info);
+     }
++#endif
+     if (ext_1_2_KHR_driver_properties) {
+       properties_1_2_KHR_driver_properties.pNext = properties_2.pNext;
+       properties_2.pNext = &properties_1_2_KHR_driver_properties;
+@@ -705,6 +713,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     }
+   }
+ 
++#ifdef VK_KHR_portability_subset
+   if (ext_KHR_portability_subset) {
+     if (with_gpu_emulation) {
+       XE_UI_VULKAN_FEATURE_2(features_KHR_portability_subset,
+@@ -721,6 +730,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+       XE_UI_VULKAN_FEATURE_2(features_KHR_portability_subset, triangleFans)
+     }
+   } else {
++#endif
+     // Not a portability subset device.
+     XE_UI_VULKAN_FEATURE_IMPLIED(constantAlphaColorBlendFactors)
+     XE_UI_VULKAN_FEATURE_IMPLIED(imageViewFormatReinterpretation)
+@@ -729,7 +739,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     XE_UI_VULKAN_FEATURE_IMPLIED(separateStencilMaskRef)
+     XE_UI_VULKAN_FEATURE_IMPLIED(shaderSampleRateInterpolationFunctions)
+     XE_UI_VULKAN_FEATURE_IMPLIED(triangleFans)
++#ifdef VK_KHR_portability_subset
+   }
++#endif
+ 
+   if (ext_1_2_KHR_shader_float_controls) {
+     XE_UI_VULKAN_PROPERTY_2(properties_1_2_KHR_shader_float_controls,

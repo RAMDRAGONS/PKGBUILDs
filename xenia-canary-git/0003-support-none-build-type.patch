@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5bdf889d6..000000000 100644
+index 284a2a1e2..000000000 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -169,8 +169,8 @@ if(MSVC)
+@@ -175,8 +175,8 @@ if(MSVC)
    # Debug already has /Zi by default
  
    # Release
@@ -12,8 +12,8 @@ index 5bdf889d6..000000000 100644
 +  add_compile_definitions($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:_NO_DEBUG_HEAP=1>)
    add_compile_options($<$<CONFIG:Release>:/Gw>)
    add_compile_options($<$<CONFIG:Release>:/GS->)  # NoBufferSecurityCheck
-   add_compile_options($<$<CONFIG:Release>:/Zi>)    # Generate PDB debug info
-@@ -292,15 +292,15 @@ else()
+   # Generate PDB debug info. A compiler cache can't store /Zi objects, as they
+@@ -304,15 +304,15 @@ else()
  
    # Release
    add_compile_definitions(
@@ -31,6 +31,6 @@ index 5bdf889d6..000000000 100644
 +  add_compile_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-flto=thin>)
 +  add_link_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-flto=thin>)
 +  add_link_options($<$<OR:$<CONFIG:Release>,$<CONFIG:None>>:-fuse-ld=lld>)
-   get_filename_component(XE_COMPILER_REAL_PATH "${CMAKE_CXX_COMPILER}" REALPATH)
-   get_filename_component(XE_COMPILER_DIR "${XE_COMPILER_REAL_PATH}" DIRECTORY)
-   string(REGEX MATCH "^[0-9]+" XE_COMPILER_MAJOR "${CMAKE_CXX_COMPILER_VERSION}")
+   # Lets lld reuse the code it generated for unchanged modules in earlier links.
+   set(XE_THINLTO_CACHE_DIR "" CACHE PATH
+       "Directory for lld's ThinLTO cache (empty to disable)")

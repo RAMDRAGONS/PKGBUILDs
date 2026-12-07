@@ -3,7 +3,7 @@
 _binname=xenia_canary
 _branchname=canary_experimental
 pkgname=xenia-canary-git
-pkgver=r9128.7cc698cf2
+pkgver=r9170.47c5fe5dc
 pkgrel=1
 pkgdesc='An experimental emulator for the Xbox 360.'
 arch=('x86_64')
@@ -50,7 +50,8 @@ source=("${pkgname}::git+https://github.com/xenia-canary/xenia-canary.git#branch
         "${pkgname}.desktop"
         '0001-Use-system-dependencies.patch'
         '0002-Fix-physical-heap-test-alignment-on-Linux.patch'
-        '0003-support-none-build-type.patch')
+        '0003-support-none-build-type.patch'
+        '0004-guard-vulkan-portability-subset.patch')
 sha256sums=('SKIP'
             'SKIP'
             'SKIP'
@@ -65,7 +66,8 @@ sha256sums=('SKIP'
             '6df34559e1bb42e1c0a67152a8f1ebd8c59bd890f6d7625f711ae80859165822'
             '5151b8e7ed2c56c0b96a746d8910d383f2e729f459f19c4638bd03c9699b2758'
             '51f3ec6c06d2cbb7e27f8235c1aa2fc2ca99123462d9580f868104fef603068d'
-            '1f27c013e5ece458c5aba1a89852ef4b6d644b23d295a0975c9384e3c23a7709')
+            '137f2f48bbb25a6ac298481741f37a14d02723abae62cf0a1ca00bf6e431832e'
+            'c986dd28d97cbfe817eb28b3c8e3e820f67fab85a880a4cdf9498f7705ffbd55')
 
 pkgver() {
   printf 'r%s.%s' "$(git -C ${pkgname} rev-list --count HEAD)" "$(git -C ${pkgname} rev-parse --short HEAD)"
@@ -92,6 +94,9 @@ prepare() {
 
   # Support CMAKE_BUILD_TYPE=None
   git -C "${pkgname}" apply --verbose "${srcdir}"/0003-support-none-build-type.patch
+
+  # Guard VK_KHR_portability_subset for newer Vulkan-Headers
+  git -C "${pkgname}" apply --verbose "${srcdir}"/0004-guard-vulkan-portability-subset.patch
 }
 
 build() {
