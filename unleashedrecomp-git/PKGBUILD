@@ -3,7 +3,7 @@
 pkgname=unleashedrecomp-git
 _pkgname=UnleashedRecomp
 _appid=io.github.hedge_dev.unleashedrecomp
-pkgver=1.0.3.r13.g700bbd2
+pkgver=1.0.3.r14.g4d0ca15
 pkgrel=1
 pkgdesc="An unofficial PC port of the Xbox 360 version of Sonic Unleashed created through the process of static recompilation. (Git version)"
 arch=('x86_64')
@@ -40,6 +40,7 @@ source=("git+https://github.com/hedge-dev/UnleashedRecomp.git"
         "git+https://github.com/aras-p/smol-v"
         'xdg-basedir.patch'
         'system-libs.patch'
+        'plume-portability-subset.patch'
         '1519.patch'
         '1558.patch'
         '1727.patch'
@@ -77,6 +78,7 @@ sha256sums=('SKIP'
             'SKIP'
             'bd689283161308d5c0727b4dc49e3fb72ea11a3908eee6a63e15d778b85267c3'
             'b0a7db71fbb041399cf0a03ae93dd4600ae80d1ab15b7598adb8e78dbeecd21b'
+            '327fefcc0dc0a690f738547dfe3218bc818a4a8d14e87aae299002ec092917fb'
             '57c8014435dffd1da789f6a8b13216f8203369cb04fa629d157cb4618f56831b'
             'df12e32a0a2380ce508366d1392523e75f989edce3fdb177956c2e77905ed2cc'
             '8f2860c16412dd5baa059878605ab53153b4d557d10400163d141674d931a068'
@@ -145,6 +147,7 @@ prepare() {
 
   patch -Np1 -i "$srcdir/xdg-basedir.patch"
   patch -Np1 -i "$srcdir/system-libs.patch"
+  patch -Np1 -i "$srcdir/plume-portability-subset.patch"
   patch -Np1 -i "$srcdir/1519.patch"
   patch -Np1 -i "$srcdir/1558.patch"
   patch -Np1 -i "$srcdir/1727.patch"

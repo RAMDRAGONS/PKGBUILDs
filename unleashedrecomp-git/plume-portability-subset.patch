@@ -1,0 +1,42 @@
+diff --git a/thirdparty/plume/plume_vulkan.cpp b/thirdparty/plume/plume_vulkan.cpp
+index 9103ca8..328f483 100644
+--- a/thirdparty/plume/plume_vulkan.cpp
++++ b/thirdparty/plume/plume_vulkan.cpp
+@@ -84,8 +84,10 @@ namespace plume {
+         VK_KHR_PRESENT_ID_EXTENSION_NAME,
+         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
+         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
++#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+         // Vulkan spec requires this to be enabled if supported by the driver.
+         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
++#endif
+     };
+ 
+     // Common functions.
+@@ -3826,10 +3828,12 @@ namespace plume {
+         bufferDeviceAddressFeatures.pNext = featuresChain;
+         featuresChain = &bufferDeviceAddressFeatures;
+ 
++#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+         VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures = {};
+         portabilityFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
+         portabilityFeatures.pNext = featuresChain;
+         featuresChain = &portabilityFeatures;
++#endif
+ 
+         VkPhysicalDeviceFeatures2 deviceFeatures = {};
+         deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+@@ -3901,11 +3905,13 @@ namespace plume {
+             createDeviceChain = &bufferDeviceAddressFeatures;
+         }
+ 
++#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+         const bool portabilitySubset = supportedOptionalExtensions.find(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) != supportedOptionalExtensions.end();
+         if (portabilitySubset) {
+             portabilityFeatures.pNext = createDeviceChain;
+             createDeviceChain = &portabilityFeatures;
+         }
++#endif
+ 
+         // Retrieve the information for the queue families.
+         uint32_t queueFamilyCount = 0;
