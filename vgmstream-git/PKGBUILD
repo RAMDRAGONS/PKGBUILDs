@@ -1,7 +1,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 
 pkgname=vgmstream-git
-pkgver=r2168.67.g3a833c7b
+pkgver=r2168.73.gcd98dc33
 pkgrel=1
 pkgdesc='Library for playback of various streamed audio formats used in video games'
 arch=(x86_64)
@@ -16,14 +16,12 @@ source=(${pkgname}::git+https://github.com/vgmstream/vgmstream.git
         https://downloads.xiph.org/releases/celt/celt-0.6.1.tar.gz
         https://downloads.xiph.org/releases/celt/celt-0.11.0.tar.gz
         disable-audacious.patch
-        install-headers.patch
-        fix-opus-frame-info-types.patch)
+        install-headers.patch)
 sha256sums=('SKIP'
             'a991dff4a9e0772ede0881d81cdc7ac559148c2194885cbdd534fe4af43779da'
             'c94d4d34f5a2caa1574b1a94869202cacd959b55f643a8bafe0660008acad9c3'
             'ff6061d3bfad3c83485abf00d810c605e4258a38b839040d0701d58c02f64ea8'
-            '152764d91c1319cb6bd0211a012eb6300c1383540bb38b59a69d8d7adb538807'
-            '4955e7b4fa5e1fadce47b5e1527688b925446661795a53eb20828aa3e1093d3c')
+            '152764d91c1319cb6bd0211a012eb6300c1383540bb38b59a69d8d7adb538807')
 
 pkgver() {
   cd "$srcdir/$pkgname"
@@ -34,7 +32,6 @@ prepare() {
   cd "$srcdir/$pkgname"
   patch -p0 < "$srcdir"/disable-audacious.patch
   patch -p0 < "$srcdir"/install-headers.patch
-  patch -p0 < "$srcdir"/fix-opus-frame-info-types.patch
 }
 
 celt_symbols=(
@@ -100,7 +97,7 @@ EOF
 
   cd "$srcdir/$pkgname"
   ./bootstrap
-  CFLAGS="$CFLAGS -DVGM_USE_FFMPEG -DVGM_USE_MPEG -DVGM_USE_VORBIS -DVGM_USE_G7221 -DVGM_USE_ATRAC9 -DVGM_USE_CELT -DVGM_USE_SPEEX" \
+  CFLAGS="$CFLAGS -DVGM_USE_FFMPEG -DVGM_USE_MPEG -DVGM_USE_VORBIS -DVGM_USE_G7221 -DVGM_USE_G719 -DVGM_USE_ATRAC9 -DVGM_USE_CELT -DVGM_USE_SPEEX" \
     LIBS="-lavcodec -lavformat -lavutil -latrac9 $srcdir/celt-0.6.1/libcelt/.libs/libcelt.a $srcdir/celt-0.11.0/libcelt/.libs/libcelt0.a -lm" \
     ./configure --prefix=/usr
   make -f Makefile.autotools

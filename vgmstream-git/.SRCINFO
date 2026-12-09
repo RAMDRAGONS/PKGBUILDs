@@ -1,6 +1,6 @@
 pkgbase = vgmstream-git
 	pkgdesc = Library for playback of various streamed audio formats used in video games
-	pkgver = r2168.67.g3a833c7b
+	pkgver = r2168.73.gcd98dc33
 	pkgrel = 1
 	url = https://github.com/vgmstream/vgmstream
 	arch = x86_64
@@ -23,12 +23,10 @@ pkgbase = vgmstream-git
 	source = https://downloads.xiph.org/releases/celt/celt-0.11.0.tar.gz
 	source = disable-audacious.patch
 	source = install-headers.patch
-	source = fix-opus-frame-info-types.patch
 	sha256sums = SKIP
 	sha256sums = a991dff4a9e0772ede0881d81cdc7ac559148c2194885cbdd534fe4af43779da
 	sha256sums = c94d4d34f5a2caa1574b1a94869202cacd959b55f643a8bafe0660008acad9c3
 	sha256sums = ff6061d3bfad3c83485abf00d810c605e4258a38b839040d0701d58c02f64ea8
 	sha256sums = 152764d91c1319cb6bd0211a012eb6300c1383540bb38b59a69d8d7adb538807
-	sha256sums = 4955e7b4fa5e1fadce47b5e1527688b925446661795a53eb20828aa3e1093d3c
 
 pkgname = vgmstream-git
