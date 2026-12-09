@@ -3,7 +3,7 @@
 
 pkgname=spirv-tools-git
 epoch=3
-pkgver="2026.4".4903.b570f00a7
+pkgver=2026.6dev.4954.9c5bc9d91
 pkgrel=1
 pkgdesc='API and commands for processing SPIR-V modules'
 url='https://github.com/KhronosGroup/SPIRV-Tools'
@@ -68,10 +68,14 @@ prepare() {
 pkgver() {
   local _ver1 _ver2
   # read fails if only 1 var is used
-  IFS="," read -r _ver1 _ver2 < _build/build-version.inc || [ -n "_ver1" ]
-  
-  cd SPIRV-Tools  
-  echo ${_ver1//v/}.$(git rev-list --count HEAD).$(git rev-parse --short HEAD)
+  IFS="," read -r _ver1 _ver2 < _build/build-version.inc || [ -n "$_ver1" ]
+
+  _ver1=${_ver1//\"/}
+  _ver1=${_ver1#v}
+  _ver1=${_ver1//-/}
+
+  cd SPIRV-Tools
+  echo ${_ver1}.$(git rev-list --count HEAD).$(git rev-parse --short HEAD)
 }
 
 
