@@ -1,9 +1,9 @@
 diff --git i/CMakeModules/DuckStationDependencies.cmake w/CMakeModules/DuckStationDependencies.cmake
-index 8c11e5d8f..8934ca02c 100644
+index 460fb3ab9..60499848e 100644
 --- i/CMakeModules/DuckStationDependencies.cmake
 +++ w/CMakeModules/DuckStationDependencies.cmake
-@@ -5,31 +5,9 @@
- # packages or build recipes without explicit permission from the copyright holder.
+@@ -2,31 +2,9 @@
+ # SPDX-License-Identifier: CC-BY-NC-ND-4.0
  
  # Get prebuilt dependencies for the current platform and architecture.
 -if(APPLE)
@@ -36,7 +36,7 @@ index 8c11e5d8f..8934ca02c 100644
  
  # Enable threads everywhere.
  set(THREADS_PREFER_PTHREAD_FLAG ON)
-@@ -41,67 +19,94 @@ if(NOT APPLE)
+@@ -38,67 +16,94 @@ if(NOT APPLE)
    find_package(Libbacktrace REQUIRED)
  endif()
  
@@ -181,7 +181,7 @@ index 8c11e5d8f..8934ca02c 100644
  # Libraries that are pulled in from host.
  find_package(CURL REQUIRED)
  if(LINUX)
-@@ -116,7 +121,7 @@ if(LINUX)
+@@ -114,7 +119,7 @@ if(LINUX)
    find_package(Wayland REQUIRED Egl)
  endif()
  
@@ -191,10 +191,10 @@ index 8c11e5d8f..8934ca02c 100644
    message(WARNING "FFmpeg not found, using bundled headers.")
    set(FFMPEG_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/dep/ffmpeg/include")
 diff --git i/CMakeModules/DuckStationUtils.cmake w/CMakeModules/DuckStationUtils.cmake
-index bcab3c160..b0982e599 100644
+index 56a599ab9..872549265 100644
 --- i/CMakeModules/DuckStationUtils.cmake
 +++ w/CMakeModules/DuckStationUtils.cmake
-@@ -382,6 +382,7 @@ function(add_resources TARGET DEST_SUBDIR SOURCE_DIR)
+@@ -386,6 +386,7 @@ function(add_resources TARGET DEST_SUBDIR SOURCE_DIR)
  endfunction()
  
  function(add_runtime_libraries TARGET)
