@@ -1,4 +1,4 @@
-From 2f91de999a2834d88317bf9ff23b1bfee0cf7c5e Mon Sep 17 00:00:00 2001
+From 9d75b3d35a0579311b39477fdc6f5fead006a084 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:17:02 -0500
 Subject: [PATCH 06/10] hidapi: Fix building the Switch 2 stick models with

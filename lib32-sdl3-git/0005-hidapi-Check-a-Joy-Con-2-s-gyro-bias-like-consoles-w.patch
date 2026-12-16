@@ -1,4 +1,4 @@
-From e7bca36b13d81b70517204505afcc7abbe3e05d7 Mon Sep 17 00:00:00 2001
+From bb3ad4e814e1f305bb3dbd18e35ff09b9a841fac Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:59:13 -0500
 Subject: [PATCH 05/10] hidapi: Check a Joy-Con 2's gyro bias like consoles

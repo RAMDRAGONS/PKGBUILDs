@@ -1,4 +1,4 @@
-From ef6a83a03d5b75b8dcfb44e06c919f1af2a00140 Mon Sep 17 00:00:00 2001
+From 414dfd61b82721fb0db4ee0323f5a390452ad5d4 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 14:45:50 -0500
 Subject: [PATCH 07/10] hidapi: Stop pausing the rumble thread after every

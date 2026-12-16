@@ -1,4 +1,4 @@
-From 2f582be8d011e0cd5619ba5c8ebd82caafe44fc8 Mon Sep 17 00:00:00 2001
+From 16c2081baae075cc87318fa00d64a9dfdcda31a0 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 14:45:50 -0500
 Subject: [PATCH 09/10] hidapi: Replace a Switch 2 rumble report that is still

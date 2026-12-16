@@ -1,8 +1,8 @@
-From 684d0de8b2fbbaf7f8389393c442e754d21d781a Mon Sep 17 00:00:00 2001
+From 2e26912df0d349e3529fda0c39a73c3df532055c Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:11:27 -0500
-Subject: [PATCH] hidapi: Report the battery and vibration stops of Switch 2
- controllers
+Subject: [PATCH 10/10] hidapi: Report the battery and vibration stops of
+ Switch 2 controllers
 
 Decode the battery level and charging flags the way consoles read them,
 and log when the controller stops its own vibration for a high
