@@ -1,0 +1,13 @@
+diff --git i/src/intel/vulkan/bvh/anv_bvh_defines.h w/src/intel/vulkan/bvh/anv_bvh_defines.h
+index ecdd26653fd..d28d5e3d462 100644
+--- i/src/intel/vulkan/bvh/anv_bvh_defines.h
++++ w/src/intel/vulkan/bvh/anv_bvh_defines.h
+@@ -418,7 +418,7 @@ struct anv_batch_args {
+ };
+ 
+ #ifdef VULKAN
+-TYPE(anv_batch_args, 4);
++TYPE(anv_batch_args, 8);
+ #endif
+ 
+ struct encode_args {
