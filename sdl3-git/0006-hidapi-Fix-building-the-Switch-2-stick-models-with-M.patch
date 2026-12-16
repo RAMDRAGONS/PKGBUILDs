@@ -1,0 +1,26 @@
+From 2f91de999a2834d88317bf9ff23b1bfee0cf7c5e Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:17:02 -0500
+Subject: [PATCH 06/10] hidapi: Fix building the Switch 2 stick models with
+ MSVC
+
+MSVC's preprocessor passes __VA_ARGS__ on to another macro as a single argument.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 6ae6a7f25..97e1b990a 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -398,8 +398,8 @@ static const NintendoStickModel *GetDefaultStickModel(SDL_DriverSwitch2_Context
+ {
+ #define SWITCH2_AXIS_MODEL(min, max, min_stroke, full_ratio) \
+     { (min), (max), { (min_stroke), (min_stroke) }, { (full_ratio), (full_ratio) } }
+-#define SWITCH2_STICK_MODEL(dz, ...) \
+-    { SWITCH2_AXIS_MODEL(__VA_ARGS__), SWITCH2_AXIS_MODEL(__VA_ARGS__), (dz) }
++#define SWITCH2_STICK_MODEL(dz, min, max, min_stroke, full_ratio) \
++    { SWITCH2_AXIS_MODEL(min, max, min_stroke, full_ratio), SWITCH2_AXIS_MODEL(min, max, min_stroke, full_ratio), (dz) }
+     static const NintendoStickModel joycon =
+         SWITCH2_STICK_MODEL(147, 1363, 2732, 724, 3482);
+     static const NintendoStickModel procon =

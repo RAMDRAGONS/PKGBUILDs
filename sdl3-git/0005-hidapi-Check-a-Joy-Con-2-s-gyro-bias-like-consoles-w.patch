@@ -1,0 +1,41 @@
+From e7bca36b13d81b70517204505afcc7abbe3e05d7 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:59:13 -0500
+Subject: [PATCH 05/10] hidapi: Check a Joy-Con 2's gyro bias like consoles
+ without its device info
+
+Consoles only expect gravity along a Joy-Con's own axis when they know its hardware revision, and check it like a Pro Controller otherwise.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 77818d95a..6ae6a7f25 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -314,6 +314,7 @@ typedef struct
+ 
+     Uint32 firmware_version;
+     Uint16 hw_revision;
++    bool hw_revision_valid;
+     Uint8 imu_type;
+     bool high_temp;
+ 
+@@ -635,7 +636,8 @@ static void SetupGyroBias(SDL_DriverSwitch2_Context *ctx)
+         return;
+     }
+ 
+-    if (IsJoyCon(ctx)) {
++    // Without the device info, consoles check a Joy-Con's calibration like a Pro Controller's
++    if (IsJoyCon(ctx) && ctx->hw_revision_valid) {
+         rotated = ctx->hw_revision == SWITCH2_HW_REVISION_ROTATED_IMU;
+         down = rotated ? 1 : 0;
+         accel_min = 9 * SWITCH2_ACCEL_ONE;
+@@ -1505,6 +1507,7 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
+ 
+     if (ReadFlash(ctx, SWITCH2_FLASH_ADDR_DEVICE_INFO, SWITCH2_FLASH_SIZE_DEVICE_INFO, data)) {
+         ctx->hw_revision = data[SWITCH2_HW_REVISION_OFFSET] | (data[SWITCH2_HW_REVISION_OFFSET + 1] << 8);
++        ctx->hw_revision_valid = true;
+     }
+ 
+     ReadStickData(ctx, 0);

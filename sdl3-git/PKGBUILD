@@ -4,7 +4,7 @@
 # Contributor: Christer Solskogen <christer.solskogen@gmail.com>
 
 pkgname=sdl3-git
-pkgver=3.4.0.r1311.g36b7ce3b4e
+pkgver=3.4.0.r2275.gc1fa0ea4b4
 pkgrel=1
 pkgdesc="Simple Directmedia Layer (Version 3)"
 arch=('x86_64' 'aarch64' 'armv7h')
@@ -14,10 +14,30 @@ depends=(libxkbcommon libxfixes libxrandr libxext libdecor libxi alsa-lib libxts
 	libpulse libpipewire fribidi mesa libxss libthai sndio jack libdrm libx11 glibc wayland)
 makedepends=('cmake' 'ninja' 'git' 'vulkan-headers' 'python' 'ffmpeg' 'wayland-protocols' 'ibus')
 optdepends=('vulkan-driver: vulkan renderer')
-source=("git+https://github.com/libsdl-org/SDL.git")
+source=("git+https://github.com/libsdl-org/SDL.git"
+        0001-gamepad-Map-the-Switch-2-controllers-by-position-for.patch
+        0002-hidapi-Match-the-console-s-handling-of-Switch-2-cont.patch
+        0003-hidapi-Match-the-console-s-handling-of-Switch-contro.patch
+        0004-hidapi-Read-the-user-calibration-of-the-second-Switc.patch
+        0005-hidapi-Check-a-Joy-Con-2-s-gyro-bias-like-consoles-w.patch
+        0006-hidapi-Fix-building-the-Switch-2-stick-models-with-M.patch
+        0007-hidapi-Stop-pausing-the-rumble-thread-after-every-re.patch
+        0008-hidapi-Play-Switch-2-rumble-frames-at-the-console-s-.patch
+        0009-hidapi-Replace-a-Switch-2-rumble-report-that-is-stil.patch
+        0010-hidapi-Report-the-battery-and-vibration-stops-of-Swi.patch)
 provides=("sdl3=${pkgver%.r*}")
 conflicts=("sdl3")
-sha512sums=('SKIP')
+sha512sums=('SKIP'
+            '52d7a6fed2847506793a62c18e8bdeb6dade9d3a4ef38831812bbd831d393d30caed7b22d56ad8c9b6dabef96fcaf983f69a0e8c8b9dbe32901efb1a469832c3'
+            '1af52ab80f109d9dce22c9e24fdb77151513d2babf025f9b1215ae0e9a9a6a0fc1c3bf2fe62f324bcf1ec1b42cda0872db92953183376b8092b7c6f73943f10e'
+            '4ff042304b6cdaf976e03ca3b40fd91450a4006c7d382f8ed5a28297a01d3e91ffee115b84bf55b1d8228b15ca3394513fcc79a4eada342087c81bcc78a9fdbc'
+            'ee25c610aae3cdd8b26d213261651142d644b8336d8670d0c83b584f11e227bbfb882f6c57fb49c461e0c6add9294c6d5dbdf3e358904389003d17443f8c1ef7'
+            'cb1dd8eed843f38fd8f82662b75faa1f3f60ec5e5ab66b13bda0c31723e37f55e58bf62e2be39a9e878bb5f2fac6dd2c5c5b84991ee9100dec302d3370ac0b15'
+            '22305d4c6f6e14d0a4d915ba7949cf85a1d491b44d4ac37f691329085bbd70ee8bae945e0473970ebe4842fa97aa5376aa5bd0c3635c60479a2c0fb48419463e'
+            'a2e5f1686a46e9a487c8e610fba88e20366526d90af400d6c7f187b54aaa97b191ddba102ac0f2badf62c8b34d7c22d06dbfe50b86adbe057c88226a4c6b69c0'
+            '8e79fba294627d73d2cb726662aef2dcb7f021b11af59958357ac2de114fca5329df4cdaba5081c18a382cf83dbd4d70cae7ec6a0e5999909eb210bfdf6bbd10'
+            '6bac3abd385cd1aa07046aa9e2bf052be8706e3e41b186a360ed20d3394a574ecad1780518892d095a6184797fd1d783b8792f1c3a8fae471350fc05fc21b984'
+            '18adf27f1f6a24a3660a0c466e6faf788b56e2dff6f4a9fc147b49936ba170b747f8e2adb1c991be7401be1809bf003cb130f6dbe01f84365835aeef0a5e36dc')
 
 pkgver() {
   cd SDL
@@ -26,6 +46,16 @@ pkgver() {
 
 prepare() {
   cd SDL
+  patch -Np1 -i ../0001-gamepad-Map-the-Switch-2-controllers-by-position-for.patch
+  patch -Np1 -i ../0002-hidapi-Match-the-console-s-handling-of-Switch-2-cont.patch
+  patch -Np1 -i ../0003-hidapi-Match-the-console-s-handling-of-Switch-contro.patch
+  patch -Np1 -i ../0004-hidapi-Read-the-user-calibration-of-the-second-Switc.patch
+  patch -Np1 -i ../0005-hidapi-Check-a-Joy-Con-2-s-gyro-bias-like-consoles-w.patch
+  patch -Np1 -i ../0006-hidapi-Fix-building-the-Switch-2-stick-models-with-M.patch
+  patch -Np1 -i ../0007-hidapi-Stop-pausing-the-rumble-thread-after-every-re.patch
+  patch -Np1 -i ../0008-hidapi-Play-Switch-2-rumble-frames-at-the-console-s-.patch
+  patch -Np1 -i ../0009-hidapi-Replace-a-Switch-2-rumble-report-that-is-stil.patch
+  patch -Np1 -i ../0010-hidapi-Report-the-battery-and-vibration-stops-of-Swi.patch
   sed -i '/CMAKE_REQUIRED_FLAGS.*-D_GNU_SOURCE=1/a \  list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D_GNU_SOURCE=1")' CMakeLists.txt
   sed -i 's/static inline int getresgid(uid_t \*ruid, uid_t \*euid, uid_t \*suid)/static inline int getresgid(gid_t \*rgid, gid_t \*egid, gid_t \*sgid)/' src/video/wayland/SDL_waylandvideo.c
   sed -i 's/find_package(FFmpeg)/find_package(FFmpeg COMPONENTS AVCODEC AVFORMAT AVUTIL SWSCALE)/' test/CMakeLists.txt

@@ -1,0 +1,24 @@
+From 9cbbd68735f41d1dcffbe0c8ee61e567fb031c1b Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:49:54 -0500
+Subject: [PATCH 04/10] hidapi: Read the user calibration of the second Switch
+ 2 stick from the right address
+
+Consoles read both sticks' user calibration as one block at 0x1FC040 and write the second stick's at 0x1FC060, so the right stick of a Pro Controller 2 always fell back to its factory calibration.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 766786731..77818d95a 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -73,7 +73,7 @@
+ #define SWITCH2_FLASH_ADDR_ACCEL_REFERENCE          0x13100
+ #define SWITCH2_FLASH_ADDR_FACTORY_TRIGGER_CALIB    0x13140
+ #define SWITCH2_FLASH_ADDR_USER_PRIMARY_CALIB       0x1fc040
+-#define SWITCH2_FLASH_ADDR_USER_SECONDARY_CALIB     0x1fc080
++#define SWITCH2_FLASH_ADDR_USER_SECONDARY_CALIB     0x1fc060
+ 
+ #define SWITCH2_FLASH_SIZE_SERIAL               0x10
+ #define SWITCH2_FLASH_SIZE_DEVICE_INFO          0x18

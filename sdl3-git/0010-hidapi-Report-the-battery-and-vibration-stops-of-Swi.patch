@@ -1,0 +1,148 @@
+From 684d0de8b2fbbaf7f8389393c442e754d21d781a Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:11:27 -0500
+Subject: [PATCH] hidapi: Report the battery and vibration stops of Switch 2
+ controllers
+
+Decode the battery level and charging flags the way consoles read them,
+and log when the controller stops its own vibration for a high
+temperature or a low battery. The top status bit is the low battery
+stop, not a high temperature.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 91 ++++++++++++++++++++++--
+ 1 file changed, 85 insertions(+), 6 deletions(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 87e622ae6..052445976 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -95,9 +95,21 @@
+ // This Joy-Con 2 revision stores its IMU calibration with rotated axes
+ #define SWITCH2_HW_REVISION_ROTATED_IMU 0x0701
+ 
++#define SWITCH2_POWER_OFFSET        2
++#define SWITCH2_POWER_POWERED       0x01
++#define SWITCH2_POWER_CHARGING      0x02
++#define SWITCH2_POWER_LEVEL_SHIFT   2
++
+ #define SWITCH2_STATUS_OFFSET       12
+ #define SWITCH2_STATUS_OFFSET_JC    9
+-#define SWITCH2_STATUS_HIGH_TEMP    0x80
++// Consoles take a fall of this field below 2 as a stop for a high temperature
++#define SWITCH2_STATUS_THERMAL_MASK     0x30
++#define SWITCH2_STATUS_THERMAL_SHIFT    4
++#define SWITCH2_STATUS_THERMAL_STOP     0x40
++#define SWITCH2_STATUS_BATTERY_STOP     0x80
++
++#define SWITCH2_VIBRATION_STOP_THERMAL  0x01
++#define SWITCH2_VIBRATION_STOP_BATTERY  0x02
+ 
+ // These sticks are gated, so consoles use a fixed range for them
+ #define SWITCH2_GC_PRIMARY_RANGE    857
+@@ -320,7 +332,10 @@ typedef struct
+     Uint16 hw_revision;
+     bool hw_revision_valid;
+     Uint8 imu_type;
+-    bool high_temp;
++    Uint8 last_status;
++    Uint8 vibration_stop_flags;
++    SDL_PowerState power_state;
++    int power_percent;
+ 
+     Uint64 rumble_timestamp;
+     Uint32 rumble_seq;
+@@ -1144,12 +1159,71 @@ static void HandleIMUData(SDL_DriverSwitch2_Context *ctx, SDL_Joystick *joystick
+ 
+ static void CheckStatus(SDL_DriverSwitch2_Context *ctx, Uint8 status)
+ {
+-    bool high_temp = (status & SWITCH2_STATUS_HIGH_TEMP) != 0;
++    Uint8 last = ctx->last_status;
++    Uint8 thermal = (status & SWITCH2_STATUS_THERMAL_MASK) >> SWITCH2_STATUS_THERMAL_SHIFT;
++    Uint8 last_thermal = (last & SWITCH2_STATUS_THERMAL_MASK) >> SWITCH2_STATUS_THERMAL_SHIFT;
++    Uint8 flags = ctx->vibration_stop_flags;
+ 
+-    if (high_temp && !ctx->high_temp) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Controller reported a high temperature, rumble may be paused");
++    ctx->last_status = status;
++
++    // Only the start of a stop is reported, and it lasts until the controller can vibrate again
++    if (!(status & (SWITCH2_STATUS_THERMAL_STOP | SWITCH2_STATUS_BATTERY_STOP)) && thermal >= 2) {
++        flags = 0;
++    } else {
++        if ((status & SWITCH2_STATUS_THERMAL_STOP) && !(last & SWITCH2_STATUS_THERMAL_STOP)) {
++            flags |= SWITCH2_VIBRATION_STOP_THERMAL;
++        } else if (thermal < 2 && last_thermal >= 2) {
++            flags |= SWITCH2_VIBRATION_STOP_THERMAL;
++        }
++        if ((status & SWITCH2_STATUS_BATTERY_STOP) && !(last & SWITCH2_STATUS_BATTERY_STOP)) {
++            flags |= SWITCH2_VIBRATION_STOP_BATTERY;
++        }
++    }
++
++    if (flags == ctx->vibration_stop_flags) {
++        return;
++    }
++    ctx->vibration_stop_flags = flags;
++
++    // Consoles show the low battery message first when both apply
++    if (flags & SWITCH2_VIBRATION_STOP_BATTERY) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Controller stopped vibrating because of a low battery");
++    } else if (flags & SWITCH2_VIBRATION_STOP_THERMAL) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Controller stopped vibrating because of a high temperature");
++    }
++}
++
++static void UpdatePowerInfo(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 power)
++{
++    // Consoles read the level in steps of two, up to 9, and anything else as empty
++    static const Uint8 levels[] = { 0, 1, 1, 2, 2, 3, 3, 4, 4, 4 };
++    Uint8 raw = power >> SWITCH2_POWER_LEVEL_SHIFT;
++    int level = raw < SDL_arraysize(levels) ? levels[raw] : 0;
++
++    if (power & SWITCH2_POWER_CHARGING) {
++        ctx->power_state = SDL_POWERSTATE_CHARGING;
++    } else if (power & SWITCH2_POWER_POWERED) {
++        ctx->power_state = SDL_POWERSTATE_CHARGED;
++    } else {
++        ctx->power_state = SDL_POWERSTATE_ON_BATTERY;
++    }
++    ctx->power_percent = level * 25;
++
++    if (!device->parent) {
++        SDL_SendJoystickPowerInfo(joystick, ctx->power_state, ctx->power_percent);
++    } else if (device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT) {
++        // The pair can hold a Switch Joy-Con (L) from the other driver, whose context isn't ours
++        SDL_HIDAPI_Device *left = device->parent->children[0];
++
++        if (left->product_id == USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT && left->context) {
++            SDL_DriverSwitch2_Context *other = (SDL_DriverSwitch2_Context *)left->context;
++            SDL_PowerState state = (SDL_PowerState)SDL_min(ctx->power_state, other->power_state);
++            int percent = SDL_min(ctx->power_percent, other->power_percent);
++            SDL_SendJoystickPowerInfo(joystick, state, percent);
++        } else {
++            SDL_SendJoystickPowerInfo(joystick, ctx->power_state, ctx->power_percent);
++        }
+     }
+-    ctx->high_temp = high_temp;
+ }
+ 
+ static Uint32 ApplyRumbleCurve(const Switch2_RumbleCurve *curve, Uint32 amp)
+@@ -1711,6 +1785,10 @@ static bool HIDAPI_DriverSwitch2_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joy
+     // Set up for vertical mode
+     ctx->vertical_mode = SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_VERTICAL_JOY_CONS, false);
+ 
++    if (device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER) {
++        SDL_SendJoystickPowerInfo(joystick, SDL_POWERSTATE_NO_BATTERY, -1);
++    }
++
+     return true;
+ }
+ 
+@@ -2381,6 +2459,7 @@ static void HIDAPI_DriverSwitch2_HandleStatePacket(SDL_HIDAPI_Device *device, SD
+         if (handled) {
+             int offset = data[0] == SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_RIGHT ? SWITCH2_IMU_OFFSET_JCR : SWITCH2_IMU_OFFSET;
+ 
++            UpdatePowerInfo(device, joystick, ctx, data[SWITCH2_POWER_OFFSET]);
+             CheckStatus(ctx, data[is_joycon ? SWITCH2_STATUS_OFFSET_JC : SWITCH2_STATUS_OFFSET]);
+             if (size > offset + SWITCH2_IMU_DATA_SIZE && data[offset]) {
+                 HandleIMUData(ctx, joystick, timestamp, &data[offset + 1]);

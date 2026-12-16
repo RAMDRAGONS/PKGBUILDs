@@ -1,0 +1,2698 @@
+From 5102155e7825a710698af36a15890cc418a07da5 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:10:41 -0500
+Subject: [PATCH 02/10] hidapi: Match the console's handling of Switch 2
+ controllers
+
+The Switch 2 driver handled sticks, motion data and rumble differently
+from Nintendo's consoles, and could run the GameCube controller's motor
+all of the time. Follow the console's behavior, as the hid-nintendo
+driver does.
+
+Setup: send the same commands as the console over USB, including the
+rumble parameters stored in each controller with the actuators' thermal
+protection turned on, instead of padding. Read the IMU configuration
+and reset the IMU's FIFO on the firmware versions that need it. Log a
+warning if a controller reports a high temperature.
+
+Sticks: use the stick model stored in each controller for its range and
+deadzone, with a radial deadzone like the console, or a per-axis one on
+the GameCube controller's gated sticks. Fall back the way the console
+does if there's no valid calibration. The sideways right Joy-Con's
+stick was inverted on both axes, so turn it the right way.
+
+GameCube triggers: use the console's deadzone and travel, and take the
+zero point from the first report if the controller has none stored.
+
+Motion: decode every format of the compressed data in the native
+reports, using the ranges and sample rate the IMU reports and the gyro
+bias stored in the controller, which is only used if it's plausible.
+Timestamps come from the controller's sample counter, with lost samples
+accounted for. The sensors stay on, so turning them on or off in SDL no
+longer reconfigures the controller.
+
+Rumble: apply the console's amplitude limits, which depend on the
+frequency, the controller and the previous frame, and send frames as
+often as the console does. Use the left actuator of the Pro Controller
+for strong rumble and the right one for weak rumble, so that each has
+its own limit. Keep the GameCube controller's motor on at most half of
+the time.
+
+The stick handling is shared with the Switch driver, so it moves into a
+new file for both of them.
+---
+ src/joystick/hidapi/SDL_hidapi_nintendo.c |  148 ++
+ src/joystick/hidapi/SDL_hidapi_nintendo.h |   44 +
+ src/joystick/hidapi/SDL_hidapi_switch2.c  | 2117 +++++++++++++--------
+ 3 files changed, 1559 insertions(+), 750 deletions(-)
+ create mode 100644 src/joystick/hidapi/SDL_hidapi_nintendo.c
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_nintendo.c b/src/joystick/hidapi/SDL_hidapi_nintendo.c
+new file mode 100644
+index 000000000..58de6706d
+--- /dev/null
++++ b/src/joystick/hidapi/SDL_hidapi_nintendo.c
+@@ -0,0 +1,148 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifdef SDL_JOYSTICK_HIDAPI
++
++#include "SDL_hidapi_nintendo.h"
++
++Uint64 HIDAPI_NintendoIntSqrt64(Uint64 x)
++{
++    Uint64 r = (Uint64)SDL_sqrt((double)x);
++
++    while (r && r * r > x) {
++        r--;
++    }
++    while ((r + 1) * (r + 1) <= x) {
++        r++;
++    }
++    return r;
++}
++
++void HIDAPI_NintendoUnpackPair(const Uint8 *data, Uint16 *x, Uint16 *y)
++{
++    *x = data[0] | ((data[1] & 0x0F) << 8);
++    *y = (data[1] >> 4) | (data[2] << 4);
++}
++
++Uint16 HIDAPI_NintendoScaleStickRange(Uint16 stroke, Uint16 ratio)
++{
++    return (Uint16)((Uint32)stroke * ratio / NINTENDO_STICK_RATIO_ONE);
++}
++
++bool HIDAPI_NintendoStickIsValid(const NintendoStick *stick)
++{
++    return stick->range_x[0] > stick->deadzone &&
++           stick->range_x[1] > stick->deadzone &&
++           stick->range_y[0] > stick->deadzone &&
++           stick->range_y[1] > stick->deadzone;
++}
++
++static Sint32 ApplyAxialDeadzone(Sint32 val, Sint32 deadzone)
++{
++    if (SDL_abs(val) <= deadzone) {
++        return 0;
++    }
++    return val > 0 ? val - deadzone : val + deadzone;
++}
++
++/*
++ * Map a raw stick position to a circle with a radius of NINTENDO_STICK_MAX,
++ * rescaled so that the output starts from 0 at the edge of the deadzone.
++ *
++ * Consoles use a radial deadzone, except for sticks with an octagonal gate,
++ * whose notches need a per-axis deadzone to line up with the axes.
++ *
++ * The caller must ensure HIDAPI_NintendoStickIsValid(). Since raw values and
++ * ranges are at most 12 bits wide, no intermediate value exceeds 63 bits.
++ */
++void HIDAPI_NintendoMapStick(const NintendoStick *stick, Uint16 raw_x, Uint16 raw_y, Sint32 *out_x, Sint32 *out_y)
++{
++    Sint32 x = raw_x - stick->center_x;
++    Sint32 y = raw_y - stick->center_y;
++    Sint64 range_x, range_y;
++    Sint64 scaled_x, scaled_y, dead, full, mag, num, div;
++
++    if (stick->axial_deadzone) {
++        x = ApplyAxialDeadzone(x, stick->deadzone);
++        y = ApplyAxialDeadzone(y, stick->deadzone);
++        range_x = stick->range_x[x < 0] - stick->deadzone;
++        range_y = stick->range_y[y < 0] - stick->deadzone;
++        dead = 0;
++    } else {
++        range_x = stick->range_x[x < 0];
++        range_y = stick->range_y[y < 0];
++        dead = SDL_max(range_x, range_y) * stick->deadzone;
++    }
++
++    // Bring both axes to a common scale so the range becomes a circle
++    scaled_x = x * range_y;
++    scaled_y = y * range_x;
++    full = range_x * range_y;
++    mag = (Sint64)HIDAPI_NintendoIntSqrt64((Uint64)(scaled_x * scaled_x + scaled_y * scaled_y));
++
++    if (mag <= dead) {
++        *out_x = 0;
++        *out_y = 0;
++        return;
++    }
++
++    if (mag < full) {
++        num = NINTENDO_STICK_MAX * (mag - dead);
++        div = mag * (full - dead);
++    } else {
++        num = NINTENDO_STICK_MAX;
++        div = mag;
++    }
++
++    *out_x = (Sint32)(scaled_x * num / div);
++    *out_y = (Sint32)(scaled_y * num / div);
++
++    /*
++     * Consoles round down further if the result is out of bounds, but they
++     * check against the size of the range instead of the output. This can
++     * only be true for ranges that are too small to be from a real stick.
++     */
++    if (mag >= full && (Sint64)*out_x * *out_x + (Sint64)*out_y * *out_y > full * full) {
++        *out_x = (Sint32)(scaled_x * num / (mag + 1));
++        *out_y = (Sint32)(scaled_y * num / (mag + 1));
++    }
++}
++
++// Returns the position with Y increasing upward, like the raw values
++void HIDAPI_NintendoProcessStick(NintendoStick *stick, const Uint8 *data, Sint16 *x, Sint16 *y)
++{
++    Uint16 raw_x, raw_y;
++    Sint32 out_x, out_y;
++
++    HIDAPI_NintendoUnpackPair(data, &raw_x, &raw_y);
++    if (stick->needs_center) {
++        stick->center_x = raw_x;
++        stick->center_y = raw_y;
++        stick->needs_center = false;
++    }
++
++    HIDAPI_NintendoMapStick(stick, raw_x, raw_y, &out_x, &out_y);
++    *x = (Sint16)out_x;
++    *y = (Sint16)out_y;
++}
++
++#endif // SDL_JOYSTICK_HIDAPI
+diff --git a/src/joystick/hidapi/SDL_hidapi_nintendo.h b/src/joystick/hidapi/SDL_hidapi_nintendo.h
+index dc7622f8c..fd410a671 100644
+--- a/src/joystick/hidapi/SDL_hidapi_nintendo.h
++++ b/src/joystick/hidapi/SDL_hidapi_nintendo.h
+@@ -47,3 +47,47 @@ typedef enum
+     k_eWiiExtensionControllerType_Gamepad = 130,
+     k_eWiiExtensionControllerType_WiiUPro = 131,
+ } EWiiExtensionControllerType;
++
++// Stick range ratios are 12-bit fixed point fractions
++#define NINTENDO_STICK_RATIO_ONE 0xfff
++#define NINTENDO_STICK_MAX       32767
++
++/*
++ * All values are in raw ADC counts. The ranges are distances from the center,
++ * with the positive direction first.
++ */
++typedef struct
++{
++    Uint16 center_x;
++    Uint16 center_y;
++    Uint16 range_x[2];
++    Uint16 range_y[2];
++    Uint16 deadzone;
++    bool axial_deadzone;
++    // Use the position in the next report as the center
++    bool needs_center;
++} NintendoStick;
++
++typedef struct
++{
++    Uint16 center_min;
++    Uint16 center_max;
++    // Shortest plausible strokes, with the positive direction first
++    Uint16 stroke[2];
++    // Fractions of the calibrated strokes that reach full tilt
++    Uint16 ratio[2];
++} NintendoAxisModel;
++
++typedef struct
++{
++    NintendoAxisModel x;
++    NintendoAxisModel y;
++    Uint16 deadzone;
++} NintendoStickModel;
++
++extern Uint64 HIDAPI_NintendoIntSqrt64(Uint64 x);
++extern void HIDAPI_NintendoUnpackPair(const Uint8 *data, Uint16 *x, Uint16 *y);
++extern Uint16 HIDAPI_NintendoScaleStickRange(Uint16 stroke, Uint16 ratio);
++extern bool HIDAPI_NintendoStickIsValid(const NintendoStick *stick);
++extern void HIDAPI_NintendoMapStick(const NintendoStick *stick, Uint16 raw_x, Uint16 raw_y, Sint32 *out_x, Sint32 *out_y);
++extern void HIDAPI_NintendoProcessStick(NintendoStick *stick, const Uint8 *data, Sint16 *x, Sint16 *y);
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index a4c7a1c77..766786731 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -30,11 +30,140 @@
+ #include "../SDL_sysjoystick.h"
+ #include "SDL_hidapijoystick_c.h"
+ #include "SDL_hidapi_rumble.h"
++#include "SDL_hidapi_nintendo.h"
+ 
+ #ifdef SDL_JOYSTICK_HIDAPI_SWITCH2
+ 
+-#define RUMBLE_INTERVAL 12
+-#define RUMBLE_MAX 29000
++// Consoles send a rumble frame this often while any actuator is moving
++#define RUMBLE_INTERVAL 4
++
++#define SWITCH2_CMD_FLASH       0x02
++#define SWITCH2_CMD_INIT        0x03
++#define SWITCH2_CMD_GRIP        0x08
++#define SWITCH2_CMD_VIBRATE     0x0a
++#define SWITCH2_CMD_FEATSEL     0x0c
++#define SWITCH2_CMD_FW_INFO     0x10
++#define SWITCH2_CMD_IMU         0x11
++
++#define SWITCH2_SUBCMD_FLASH_READ           0x04
++#define SWITCH2_SUBCMD_INIT_SELECT_REPORT   0x0a
++#define SWITCH2_SUBCMD_INIT_USB             0x0d
++#define SWITCH2_SUBCMD_GRIP_ENABLE_BUTTONS  0x02
++#define SWITCH2_SUBCMD_VIBRATE_SET_PARAMS   0x08
++#define SWITCH2_SUBCMD_FEATSEL_SET_MASK     0x02
++#define SWITCH2_SUBCMD_FEATSEL_ENABLE       0x04
++#define SWITCH2_SUBCMD_FEATSEL_TRANSFER     0x06
++#define SWITCH2_SUBCMD_FW_INFO_GET          0x01
++#define SWITCH2_SUBCMD_IMU_GET_INFO         0x01
++#define SWITCH2_SUBCMD_IMU_GET_CONFIG       0x03
++
++#define SWITCH2_FEATURE_BUTTONS 0x01
++#define SWITCH2_FEATURE_ANALOG  0x02
++#define SWITCH2_FEATURE_IMU     0x04
++#define SWITCH2_FEATURE_RUMBLE  0x20
++
++#define SWITCH2_FLASH_ADDR_DEVICE_INFO              0x13000
++#define SWITCH2_FLASH_ADDR_SERIAL                   0x13002
++#define SWITCH2_FLASH_ADDR_GYRO_BIAS                0x13040
++#define SWITCH2_FLASH_ADDR_RUMBLE_PARAMS            0x13060
++#define SWITCH2_FLASH_ADDR_PRIMARY_MODEL            0x13080
++#define SWITCH2_FLASH_ADDR_FACTORY_PRIMARY_CALIB    0x130a8
++#define SWITCH2_FLASH_ADDR_SECONDARY_MODEL          0x130c0
++#define SWITCH2_FLASH_ADDR_FACTORY_SECONDARY_CALIB  0x130e8
++#define SWITCH2_FLASH_ADDR_ACCEL_REFERENCE          0x13100
++#define SWITCH2_FLASH_ADDR_FACTORY_TRIGGER_CALIB    0x13140
++#define SWITCH2_FLASH_ADDR_USER_PRIMARY_CALIB       0x1fc040
++#define SWITCH2_FLASH_ADDR_USER_SECONDARY_CALIB     0x1fc080
++
++#define SWITCH2_FLASH_SIZE_SERIAL               0x10
++#define SWITCH2_FLASH_SIZE_DEVICE_INFO          0x18
++#define SWITCH2_FLASH_SIZE_GYRO_BIAS            0x10
++#define SWITCH2_FLASH_SIZE_RUMBLE_PARAMS        0x20
++#define SWITCH2_FLASH_SIZE_ACCEL_REFERENCE      0x18
++#define SWITCH2_FLASH_SIZE_STICK_MODEL          0x28
++#define SWITCH2_FLASH_SIZE_FACTORY_AXIS_CALIB   9
++#define SWITCH2_FLASH_SIZE_FACTORY_TRIGGER_CALIB 2
++#define SWITCH2_FLASH_SIZE_USER_AXIS_CALIB      11
++
++#define SWITCH2_USER_CALIB_MAGIC 0xa1b2
++
++#define SWITCH2_HW_REVISION_OFFSET 0x16
++// This Joy-Con 2 revision stores its IMU calibration with rotated axes
++#define SWITCH2_HW_REVISION_ROTATED_IMU 0x0701
++
++#define SWITCH2_STATUS_OFFSET       12
++#define SWITCH2_STATUS_OFFSET_JC    9
++#define SWITCH2_STATUS_HIGH_TEMP    0x80
++
++// These sticks are gated, so consoles use a fixed range for them
++#define SWITCH2_GC_PRIMARY_RANGE    857
++#define SWITCH2_GC_SECONDARY_RANGE  714
++
++#define SWITCH2_TRIGGER_RANGE       4095
++// Raw trigger travel past the zero point that is ignored, then the rest
++#define SWITCH2_TRIGGER_DEADZONE    30
++#define SWITCH2_TRIGGER_TRAVEL      150
++
++/*
++ * Offsets of the IMU data's length in the native reports, including the report
++ * ID. The data follows it, and its length depends on its format, but there's
++ * always space for the longest one.
++ */
++#define SWITCH2_IMU_OFFSET          15
++#define SWITCH2_IMU_OFFSET_JCR      16
++#define SWITCH2_IMU_DATA_SIZE       40
++
++#define SWITCH2_IMU_CONFIG_SIZE         21
++#define SWITCH2_IMU_CONFIG_SIZE_FINE    29
++#define SWITCH2_IMU_SAMPLES_UNKNOWN     0xfff
++#define SWITCH2_IMU_COUNTER_MASK        0xfff
++#define SWITCH2_IMU_NO_OFFSET           3
++
++#define SWITCH2_IMU_TYPE_FIFO_RESET     3
++#define SWITCH2_IMU_REG_FIFO_CTRL       0x0a
++#define SWITCH2_IMU_REG_FIFO_STATUS     0x1b
++#define SWITCH2_IMU_REG_READ            0x80
++#define SWITCH2_IMU_FIFO_MODE_MASK      0x07
++#define SWITCH2_IMU_FIFO_CONTINUOUS     6
++
++// Accelerations are in m/s^2 and rotation speeds in rad/s, both fixed point
++#define SWITCH2_ACCEL_ONE               (1 << 16)
++#define SWITCH2_ACCEL_MAX_RANGE         (1000 * SWITCH2_ACCEL_ONE)
++#define SWITCH2_ACCEL_DFLT_FINE_RANGE   1285377 // 2 G
++#define SWITCH2_GYRO_ONE                (1 << 24)
++#define SWITCH2_GYRO_2PI                105414357
++#define SWITCH2_GYRO_DFLT_FINE_RANGE    146408832 // 500 dps
++#define SWITCH2_GYRO_MAX_BIAS           12883978 // 44 dps
++#define SWITCH2_GYRO_BIAS_MAX_TEMP      60
++
++#define SWITCH2_ROT_SHIFT   30
++#define SWITCH2_ROT_ONE     ((Sint64)1 << SWITCH2_ROT_SHIFT)
++
++/*
++ * Values used to simulate the "rumble" sensation of an eccentric rotating mass
++ * type haptic motor on the linear resonant actuator type haptics. A frequency
++ * of f Hz is encoded as 96 * log2(f / 110) + 333.
++ */
++#define RUMBLE_HI_FREQ  0x187 // 167 Hz
++#define RUMBLE_LO_FREQ  0x112 // 72 Hz
++#define RUMBLE_AMP_MAX  1023u
++
++// Fixed point representation of 1.0 for the amplitude calculations
++#define RUMBLE_ONE      10000000u
++// Limit on the combined amplitude of both frequencies
++#define RUMBLE_SUM_MAX  9800000u
++#define RUMBLE_SUM_MIN  100000u
++// If only one frequency is used, the other one is kept at this amplitude
++#define RUMBLE_KEEPALIVE 20000u
++// Going from below this amplitude to at least this much counts as starting
++#define RUMBLE_START    300000u
++
++enum
++{
++    GC_RUMBLE_OFF = 0,
++    GC_RUMBLE_ON = 1,
++    GC_RUMBLE_STOP = 2,
++};
+ 
+ // Define this if you want to log all packets from the controller
+ #if 0
+@@ -86,8 +215,8 @@ enum
+ typedef struct
+ {
+     Uint16 neutral;
+-    Uint16 max;
+-    Uint16 min;
++    Uint16 negative;
++    Uint16 positive;
+ } Switch2_AxisCalibration;
+ 
+ typedef struct
+@@ -96,6 +225,81 @@ typedef struct
+     Switch2_AxisCalibration y;
+ } Switch2_StickCalibration;
+ 
++/*
++ * Too high an amplitude can damage the actuators, and how high is too high
++ * depends on the frequency, so these must be changed along with the
++ * frequencies above. These are the output amplitudes for input amplitudes just
++ * above 0, and of 0.1, 0.5, and 1. The last is also the limit. Inputs up to the
++ * minimum are too weak to produce any output.
++ */
++typedef struct
++{
++    Uint32 min;
++    Uint32 amp[4];
++} Switch2_RumbleCurve;
++
++typedef struct
++{
++    Switch2_RumbleCurve hi;
++    Switch2_RumbleCurve lo;
++    // Frequencies below 160 Hz are boosted for one frame when they start
++    bool boost_lo;
++} Switch2_RumbleLimits;
++
++static const Uint32 switch2_rumble_curve_input[] = { 0, 1000000, 5000000, RUMBLE_ONE };
++
++static const Switch2_RumbleLimits switch2_joycon_rumble_limits = {
++    { 0, { 0, 846177, 4230884, 8461769 } },
++    { 0, { 0, 643060, 3215300, 6430600 } },
++    false
++};
++
++static const Switch2_RumbleLimits switch2_procon_rumble_limits = {
++    { 15000, { 25189, 1439080, 6216115, 9168766 } },
++    { 57235, { 41847, 965575, 3769453, 7562265 } },
++    true
++};
++
++typedef struct
++{
++    Uint16 weak;
++    Uint16 strong;
++    // The limited amplitudes in the previous frame
++    Uint32 prev_hi;
++    Uint32 prev_lo;
++} Switch2_HDRumbleState;
++
++typedef struct
++{
++    Uint16 hi_freq;
++    Uint16 hi_amp;
++    Uint16 lo_freq;
++    Uint16 lo_amp;
++} Switch2_HDRumbleFrame;
++
++typedef struct
++{
++    // X, Y, Z, W
++    Sint64 v[4];
++} Switch2_Quat;
++
++typedef struct
++{
++    bool configured;
++    Uint32 period_us;
++    // The normal range followed by the fine range
++    Uint32 accel_range[2];
++    Uint32 gyro_range[2];
++    Sint32 gyro_bias[3];
++    // Don't decode anything until it's known that no offset is applied
++    bool synced;
++    bool started;
++    bool pose_valid;
++    Switch2_Quat pose;
++    Uint32 counter; // in samples
++    Sint64 last_sample_us; // estimated host time of the last sample
++} Switch2_IMU;
++
+ typedef struct
+ {
+     SDL_HIDAPI_Device *device;
+@@ -108,35 +312,35 @@ typedef struct
+     Uint8 out_endpoint;
+     Uint8 in_endpoint;
+ 
++    Uint32 firmware_version;
++    Uint16 hw_revision;
++    Uint8 imu_type;
++    bool high_temp;
++
+     Uint64 rumble_timestamp;
+     Uint32 rumble_seq;
+-    Uint16 rumble_hi_amp;
+-    Uint16 rumble_hi_freq;
+-    Uint16 rumble_lo_amp;
+-    Uint16 rumble_lo_freq;
+-    Uint32 rumble_error;
+     bool rumble_updated;
++    bool rumble_active;
++    Uint8 rumble_params[8];
++    // One for each actuator, with the left one first if there are two
++    Switch2_HDRumbleState hd_rumble[2];
++    Uint16 gc_rumble_amplitude;
++    Uint16 gc_rumble_error;
+ 
+-    Switch2_StickCalibration left_stick;
+-    Switch2_StickCalibration right_stick;
++    NintendoStickModel stick_model[2];
++    Switch2_StickCalibration factory_calib[2];
++    Switch2_StickCalibration user_calib[2];
++    NintendoStick sticks[2];
+     Uint8 left_trigger_zero;
+     Uint8 right_trigger_zero;
++    bool trigger_zero_valid;
+ 
+-    float gyro_bias_x;
+-    float gyro_bias_y;
+-    float gyro_bias_z;
+-    float accel_bias_x;
+-    float accel_bias_y;
+-    float accel_bias_z;
++    Uint8 gyro_bias_data[SWITCH2_FLASH_SIZE_GYRO_BIAS];
++    Uint8 accel_reference_data[SWITCH2_FLASH_SIZE_ACCEL_REFERENCE];
++    bool gyro_bias_valid;
++    bool accel_reference_valid;
++    Switch2_IMU imu;
+     bool sensors_enabled;
+-    bool sensors_ready;
+-    int sample_count;
+-    Uint32 first_sensor_timestamp;
+-    Uint32 last_sensor_timestamp;
+-    Uint64 sensor_ticks;
+-    Uint64 sensor_ts_coeff;
+-    float gyro_coeff;
+-    float last_quat[4];
+ 
+     bool player_lights;
+     int player_index;
+@@ -145,25 +349,185 @@ typedef struct
+     Uint8 last_state[USB_PACKET_LENGTH];
+ } SDL_DriverSwitch2_Context;
+ 
+-static void ParseStickCalibration(Switch2_StickCalibration *stick_data, const Uint8 *data)
++static bool IsJoyCon(SDL_DriverSwitch2_Context *ctx)
+ {
+-    stick_data->x.neutral = data[0];
+-    stick_data->x.neutral |= (data[1] & 0x0F) << 8;
++    return ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT ||
++           ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT;
++}
+ 
+-    stick_data->y.neutral = data[1] >> 4;
+-    stick_data->y.neutral |= data[2] << 4;
++static Sint32 SignExtend(Uint32 value, unsigned bits)
++{
++    Uint32 sign = (Uint32)1 << (bits - 1);
+ 
+-    stick_data->x.max = data[3];
+-    stick_data->x.max |= (data[4] & 0x0F) << 8;
++    value &= (Uint32)(((Uint64)1 << bits) - 1);
++    return (Sint32)((value ^ sign) - sign);
++}
+ 
+-    stick_data->y.max = data[4] >> 4;
+-    stick_data->y.max |= data[5] << 4;
++static bool ParseStickCalibration(Switch2_StickCalibration *calib, const Uint8 *data)
++{
++    static const Uint8 uncalibrated[9] = {
++        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
++    };
+ 
+-    stick_data->x.min = data[6];
+-    stick_data->x.min |= (data[7] & 0x0F) << 8;
++    if (SDL_memcmp(uncalibrated, data, sizeof(uncalibrated)) == 0) {
++        return false;
++    }
+ 
+-    stick_data->y.min = data[7] >> 4;
+-    stick_data->y.min |= data[8] << 4;
++    HIDAPI_NintendoUnpackPair(&data[0], &calib->x.neutral, &calib->y.neutral);
++    HIDAPI_NintendoUnpackPair(&data[3], &calib->x.positive, &calib->y.positive);
++    HIDAPI_NintendoUnpackPair(&data[6], &calib->x.negative, &calib->y.negative);
++    return true;
++}
++
++static void ParseStickModel(NintendoStickModel *model, const Uint8 *data)
++{
++    Uint16 deadzone[4];
++
++    HIDAPI_NintendoUnpackPair(&data[1], &model->x.center_max, &model->y.center_max);
++    HIDAPI_NintendoUnpackPair(&data[4], &model->x.center_min, &model->y.center_min);
++    for (int i = 0; i < 2; i++) {
++        HIDAPI_NintendoUnpackPair(&data[13 + i * 3], &deadzone[i * 2], &deadzone[i * 2 + 1]);
++        HIDAPI_NintendoUnpackPair(&data[19 + i * 3], &model->x.ratio[i], &model->y.ratio[i]);
++        HIDAPI_NintendoUnpackPair(&data[25 + i * 3], &model->x.stroke[i], &model->y.stroke[i]);
++    }
++    model->deadzone = SDL_max(SDL_max(deadzone[0], deadzone[1]), SDL_max(deadzone[2], deadzone[3]));
++}
++
++static const NintendoStickModel *GetDefaultStickModel(SDL_DriverSwitch2_Context *ctx, int index)
++{
++#define SWITCH2_AXIS_MODEL(min, max, min_stroke, full_ratio) \
++    { (min), (max), { (min_stroke), (min_stroke) }, { (full_ratio), (full_ratio) } }
++#define SWITCH2_STICK_MODEL(dz, ...) \
++    { SWITCH2_AXIS_MODEL(__VA_ARGS__), SWITCH2_AXIS_MODEL(__VA_ARGS__), (dz) }
++    static const NintendoStickModel joycon =
++        SWITCH2_STICK_MODEL(147, 1363, 2732, 724, 3482);
++    static const NintendoStickModel procon =
++        SWITCH2_STICK_MODEL(120, 1621, 2477, 1290, 3482);
++    static const NintendoStickModel gccon[2] = {
++        SWITCH2_STICK_MODEL(160, 1720, 2375, 958, 4095),
++        SWITCH2_STICK_MODEL(160, 1720, 2375, 792, 4095),
++    };
++#undef SWITCH2_STICK_MODEL
++#undef SWITCH2_AXIS_MODEL
++
++    if (IsJoyCon(ctx)) {
++        return &joycon;
++    }
++    if (ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER) {
++        return &gccon[index];
++    }
++    return &procon;
++}
++
++static bool StickModelIsValid(const NintendoStickModel *model)
++{
++    return model->x.center_min < model->x.center_max &&
++           model->y.center_min < model->y.center_max &&
++           model->x.ratio[0] && model->x.ratio[1] && model->y.ratio[1] &&
++           model->x.stroke[0] > model->deadzone &&
++           model->x.stroke[1] > model->deadzone &&
++           model->y.stroke[0] > model->deadzone &&
++           model->y.stroke[1] > model->deadzone;
++}
++
++static bool AxisCalibrationIsValid(const Switch2_AxisCalibration *calib, const NintendoAxisModel *model)
++{
++    return calib->neutral > model->center_min && calib->neutral < model->center_max &&
++           calib->positive > model->stroke[0] &&
++           calib->positive < NINTENDO_STICK_RATIO_ONE - model->center_min &&
++           calib->negative > model->stroke[1] &&
++           calib->negative < model->center_max;
++}
++
++static bool ApplyStickCalibration(NintendoStick *stick, const Switch2_StickCalibration *calib, const NintendoStickModel *model)
++{
++    if (!AxisCalibrationIsValid(&calib->x, &model->x) ||
++        !AxisCalibrationIsValid(&calib->y, &model->y)) {
++        return false;
++    }
++
++    stick->center_x = calib->x.neutral;
++    stick->center_y = calib->y.neutral;
++    stick->range_x[0] = HIDAPI_NintendoScaleStickRange(calib->x.positive, model->x.ratio[0]);
++    stick->range_x[1] = HIDAPI_NintendoScaleStickRange(calib->x.negative, model->x.ratio[1]);
++    stick->range_y[0] = HIDAPI_NintendoScaleStickRange(calib->y.positive, model->y.ratio[0]);
++    stick->range_y[1] = HIDAPI_NintendoScaleStickRange(calib->y.negative, model->y.ratio[1]);
++
++    return HIDAPI_NintendoStickIsValid(stick);
++}
++
++static void SetupStick(SDL_DriverSwitch2_Context *ctx, int index)
++{
++    const NintendoStickModel *model = &ctx->stick_model[index];
++    NintendoStick *stick = &ctx->sticks[index];
++    bool is_gamecube = ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER;
++
++    if (!StickModelIsValid(model)) {
++        model = GetDefaultStickModel(ctx, index);
++    }
++
++    stick->deadzone = model->deadzone;
++    stick->axial_deadzone = is_gamecube;
++    stick->needs_center = false;
++
++    if (!ApplyStickCalibration(stick, &ctx->user_calib[index], model) &&
++        !ApplyStickCalibration(stick, &ctx->factory_calib[index], model)) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "No valid calibration for stick %d, assuming it's centered", index);
++        stick->needs_center = true;
++        for (int i = 0; i < 2; i++) {
++            stick->range_x[i] = model->x.stroke[i];
++            stick->range_y[i] = model->y.stroke[i];
++        }
++        stick->deadzone = model->deadzone * 2;
++    }
++
++    if (is_gamecube) {
++        Uint16 range = index ? SWITCH2_GC_SECONDARY_RANGE : SWITCH2_GC_PRIMARY_RANGE;
++
++        for (int i = 0; i < 2; i++) {
++            stick->range_x[i] = range;
++            stick->range_y[i] = range;
++        }
++    }
++
++    // This is only possible if the model is valid but implausible
++    if (!HIDAPI_NintendoStickIsValid(stick)) {
++        stick->deadzone = GetDefaultStickModel(ctx, index)->deadzone;
++    }
++    if (!HIDAPI_NintendoStickIsValid(stick)) {
++        stick->deadzone = 0;
++    }
++}
++
++static void SendStick(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, int index, const Uint8 *data, Uint8 axis_x, Uint8 axis_y)
++{
++    Sint16 x, y;
++
++    HIDAPI_NintendoProcessStick(&ctx->sticks[index], data, &x, &y);
++    SDL_SendJoystickAxis(timestamp, joystick, axis_x, x);
++    SDL_SendJoystickAxis(timestamp, joystick, axis_y, -y);
++}
++
++static void SendTrigger(Uint64 timestamp, SDL_Joystick *joystick, Uint8 axis, Uint8 zero, Uint8 data)
++{
++    int value = (int)data - zero - SWITCH2_TRIGGER_DEADZONE;
++
++    value = SDL_clamp(value * SWITCH2_TRIGGER_RANGE / SWITCH2_TRIGGER_TRAVEL, 0, SWITCH2_TRIGGER_RANGE);
++    SDL_SendJoystickAxis(timestamp, joystick, axis,
++                         (Sint16)HIDAPI_RemapVal((float)value, 0, SWITCH2_TRIGGER_RANGE, SDL_MIN_SINT16, SDL_MAX_SINT16));
++}
++
++static void SendTriggers(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, const Uint8 *data)
++{
++    // Without a calibration, consoles assume that the triggers start released
++    if (!ctx->trigger_zero_valid) {
++        ctx->left_trigger_zero = data[0];
++        ctx->right_trigger_zero = data[1];
++        ctx->trigger_zero_valid = true;
++    }
++
++    SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, ctx->left_trigger_zero, data[0]);
++    SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, ctx->right_trigger_zero, data[1]);
+ }
+ 
+ static int SendBulkData(SDL_DriverSwitch2_Context *ctx, const Uint8 *data, unsigned size)
+@@ -212,34 +576,778 @@ static int RecvBulkData(SDL_DriverSwitch2_Context *ctx, Uint8 *data, unsigned si
+     return total_transferred;
+ }
+ 
+-static void MapJoystickAxis(Uint64 timestamp, SDL_Joystick *joystick, Uint8 axis, const Switch2_AxisCalibration *calib, float value, bool invert)
++/*
++ * Convert a little-endian single-precision float to an integer multiplied by
++ * scale. Returns false if the result isn't finite or doesn't fit.
++ */
++static bool ParseFloat(const Uint8 *data, Uint32 scale, Sint32 *out)
+ {
+-    Sint16 mapped_value;
+-    if (calib && calib->neutral && calib->min && calib->max) {
+-        value -= calib->neutral;
+-        if (value < 0) {
+-            value /= calib->min;
+-        } else {
+-            value /= calib->max;
+-        }
+-        mapped_value = (Sint16) SDL_clamp(value * SDL_MAX_SINT16, SDL_MIN_SINT16, SDL_MAX_SINT16);
++    Uint32 bits = data[0] | (data[1] << 8) | (data[2] << 16) | ((Uint32)data[3] << 24);
++    int exponent = (bits >> 23) & 0xFF;
++    Uint64 value;
++
++    if (exponent == 0xFF) {
++        return false;
++    }
++
++    // Values this small, including denormals, round to 0 at any scale
++    if (exponent < 64) {
++        *out = 0;
++        return true;
++    }
++
++    // Values this large don't fit, even with a scale of 1
++    if (exponent > 157) {
++        return false;
++    }
++
++    value = (Uint64)((bits & 0x7FFFFF) | 0x800000) * scale;
++    if (exponent >= 150) {
++        value <<= exponent - 150;
+     } else {
+-        mapped_value = (Sint16) HIDAPI_RemapVal(value, 0, 4096, SDL_MIN_SINT16, SDL_MAX_SINT16);
++        // This is at most 86, but shifting by 64 or more is undefined
++        value >>= SDL_min(150 - exponent, 63);
+     }
+-    if (invert) {
+-        mapped_value = ~mapped_value;
++
++    if (value > SDL_MAX_SINT32) {
++        return false;
+     }
+-    SDL_SendJoystickAxis(timestamp, joystick, axis, mapped_value);
++
++    *out = (bits & 0x80000000) ? -(Sint32)value : (Sint32)value;
++    return true;
+ }
+ 
+-static void MapTriggerAxis(Uint64 timestamp, SDL_Joystick *joystick, Uint8 axis, Uint8 max, float value)
++static void SetupGyroBias(SDL_DriverSwitch2_Context *ctx)
+ {
+-    Sint16 mapped_value = (Sint16) HIDAPI_RemapVal(
+-        SDL_clamp((value - max) / (232.f - max), 0, 1),
+-        0, 1,
+-        SDL_MIN_SINT16, SDL_MAX_SINT16
+-    );
+-    SDL_SendJoystickAxis(timestamp, joystick, axis, mapped_value);
++    Switch2_IMU *imu = &ctx->imu;
++    bool rotated = false;
++    // The axis that gravity was along when the calibration was done
++    int down = 2;
++    Sint32 accel_min = 8 * SWITCH2_ACCEL_ONE;
++    Sint32 accel_max = 12 * SWITCH2_ACCEL_ONE;
++    Sint32 accel[3];
++    Sint32 bias[3];
++    Sint32 temp;
++
++    SDL_zeroa(imu->gyro_bias);
++
++    if (!ctx->gyro_bias_valid || !ctx->accel_reference_valid) {
++        return;
++    }
++
++    if (IsJoyCon(ctx)) {
++        rotated = ctx->hw_revision == SWITCH2_HW_REVISION_ROTATED_IMU;
++        down = rotated ? 1 : 0;
++        accel_min = 9 * SWITCH2_ACCEL_ONE;
++        accel_max = 11 * SWITCH2_ACCEL_ONE;
++    }
++
++    if (!ParseFloat(ctx->gyro_bias_data, SWITCH2_ACCEL_ONE, &temp) ||
++        temp < 0 || temp > SWITCH2_GYRO_BIAS_MAX_TEMP * SWITCH2_ACCEL_ONE) {
++        return;
++    }
++
++    for (int i = 0; i < 3; i++) {
++        if (!ParseFloat(&ctx->gyro_bias_data[4 + i * 4], SWITCH2_GYRO_ONE, &bias[i]) ||
++            SDL_abs(bias[i]) > SWITCH2_GYRO_MAX_BIAS) {
++            return;
++        }
++
++        if (!ParseFloat(&ctx->accel_reference_data[12 + i * 4], SWITCH2_ACCEL_ONE, &accel[i])) {
++            return;
++        }
++
++        accel[i] = SDL_abs(accel[i]);
++        if (i == down ? (accel[i] < accel_min || accel[i] > accel_max) : accel[i] > SWITCH2_ACCEL_ONE) {
++            return;
++        }
++    }
++
++    if (rotated) {
++        Sint32 tmp = bias[0];
++        bias[0] = bias[1];
++        bias[1] = tmp;
++        bias[2] = -bias[2];
++    }
++
++    SDL_memcpy(imu->gyro_bias, bias, sizeof(bias));
++}
++
++static void ParseIMUConfig(SDL_DriverSwitch2_Context *ctx, const Uint8 *data, int length)
++{
++    Switch2_IMU *imu = &ctx->imu;
++    Sint32 accel[2] = { 0, SWITCH2_ACCEL_DFLT_FINE_RANGE };
++    Sint32 gyro[2] = { 0, SWITCH2_GYRO_DFLT_FINE_RANGE };
++    Uint32 rate;
++
++    SDL_zerop(imu);
++
++    if (length < SWITCH2_IMU_CONFIG_SIZE || !data[0]) {
++        return;
++    }
++
++    rate = data[1] | (data[2] << 8) | (data[3] << 16) | ((Uint32)data[4] << 24);
++    if (rate < 1 || rate > 1000000) {
++        return;
++    }
++
++    for (int i = 0; i < (length < SWITCH2_IMU_CONFIG_SIZE_FINE ? 1 : 2); i++) {
++        if (!ParseFloat(&data[13 + i * 8], SWITCH2_ACCEL_ONE, &accel[i]) ||
++            !ParseFloat(&data[17 + i * 8], SWITCH2_GYRO_ONE, &gyro[i])) {
++            return;
++        }
++    }
++
++    for (int i = 0; i < 2; i++) {
++        if (accel[i] <= 0 || accel[i] > SWITCH2_ACCEL_MAX_RANGE || gyro[i] <= 0) {
++            return;
++        }
++        imu->accel_range[i] = accel[i];
++        imu->gyro_range[i] = gyro[i];
++    }
++
++    imu->period_us = 1000000 / rate;
++    imu->configured = true;
++}
++
++static Sint64 RotMul(Sint64 a, Sint64 b)
++{
++    return (a * b) >> SWITCH2_ROT_SHIFT;
++}
++
++static void QuatNormalize(Switch2_Quat *q)
++{
++    Uint64 sum = 0;
++    Sint64 norm;
++
++    for (int i = 0; i < 4; i++) {
++        sum += (Uint64)(q->v[i] * q->v[i]);
++    }
++
++    norm = (Sint64)HIDAPI_NintendoIntSqrt64(sum);
++    if (!norm) {
++        return;
++    }
++    for (int i = 0; i < 4; i++) {
++        q->v[i] = q->v[i] * SWITCH2_ROT_ONE / norm;
++    }
++}
++
++// Multiply quaternions, with the products summed before losing any precision
++static void QuatMul(Switch2_Quat *out, const Switch2_Quat *a, const Switch2_Quat *b)
++{
++    const Sint64 *p = a->v;
++    const Sint64 *q = b->v;
++    Switch2_Quat result;
++
++    result.v[0] = p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1];
++    result.v[1] = p[3] * q[1] + p[1] * q[3] + p[2] * q[0] - p[0] * q[2];
++    result.v[2] = p[3] * q[2] + p[2] * q[3] + p[0] * q[1] - p[1] * q[0];
++    result.v[3] = p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2];
++
++    for (int i = 0; i < 4; i++) {
++        out->v[i] = result.v[i] >> SWITCH2_ROT_SHIFT;
++    }
++}
++
++// Get the rotation vector between two poses, relative to the first one
++static void QuatDelta(const Switch2_Quat *from, const Switch2_Quat *to, Sint64 rotation[3])
++{
++    Switch2_Quat delta = {
++        { -from->v[0], -from->v[1], -from->v[2], from->v[3] }
++    };
++    Sint64 sin_sq, scale;
++    int shift = 1;
++
++    QuatMul(&delta, &delta, to);
++    QuatNormalize(&delta);
++
++    // Both q and -q are the same rotation, so use the one that's shorter
++    if (delta.v[3] < 0) {
++        for (int i = 0; i < 4; i++) {
++            delta.v[i] = -delta.v[i];
++        }
++    }
++
++    // Halve the rotation until it's small enough for the series below
++    for (;;) {
++        sin_sq = 0;
++        for (int i = 0; i < 3; i++) {
++            sin_sq += delta.v[i] * delta.v[i];
++        }
++        sin_sq >>= SWITCH2_ROT_SHIFT;
++        if (sin_sq < SWITCH2_ROT_ONE >> 8) {
++            break;
++        }
++
++        delta.v[3] += SWITCH2_ROT_ONE;
++        QuatNormalize(&delta);
++        shift++;
++    }
++
++    // asin(x) / x = 1 + x^2 / 6 + 3x^4 / 40 + 5x^6 / 112
++    scale = SWITCH2_ROT_ONE * 3 / 40 + RotMul(sin_sq, SWITCH2_ROT_ONE * 5 / 112);
++    scale = SWITCH2_ROT_ONE / 6 + RotMul(sin_sq, scale);
++    scale = SWITCH2_ROT_ONE + RotMul(sin_sq, scale);
++
++    for (int i = 0; i < 3; i++) {
++        rotation[i] = RotMul(delta.v[i], scale) * ((Sint64)1 << shift);
++    }
++}
++
++// Rotate a pose by a rotation vector that's relative to it
++static void QuatRotate(Switch2_Quat *pose, const Sint64 rotation[3])
++{
++    Switch2_Quat delta;
++    Sint64 angle_sq, max_angle = 0;
++    Sint64 sin_scale, cos;
++    int shift = 1;
++
++    // Use a small enough part of the rotation for the series below
++    for (int i = 0; i < 3; i++) {
++        max_angle = SDL_max(max_angle, rotation[i] < 0 ? -rotation[i] : rotation[i]);
++    }
++    while (max_angle >> shift >= SWITCH2_ROT_ONE >> 4) {
++        shift++;
++    }
++
++    angle_sq = 0;
++    for (int i = 0; i < 3; i++) {
++        delta.v[i] = rotation[i] / ((Sint64)1 << shift);
++        angle_sq += delta.v[i] * delta.v[i];
++    }
++    angle_sq >>= SWITCH2_ROT_SHIFT;
++
++    // sin(x) / x = 1 - x^2 / 6 + x^4 / 120
++    sin_scale = SWITCH2_ROT_ONE / 6 - RotMul(angle_sq, SWITCH2_ROT_ONE / 120);
++    sin_scale = SWITCH2_ROT_ONE - RotMul(angle_sq, sin_scale);
++
++    // cos(x) = 1 - x^2 / 2 + x^4 / 24 - x^6 / 720
++    cos = SWITCH2_ROT_ONE / 24 - RotMul(angle_sq, SWITCH2_ROT_ONE / 720);
++    cos = SWITCH2_ROT_ONE / 2 - RotMul(angle_sq, cos);
++    cos = SWITCH2_ROT_ONE - RotMul(angle_sq, cos);
++
++    for (int i = 0; i < 3; i++) {
++        delta.v[i] = RotMul(delta.v[i], sin_scale);
++    }
++    delta.v[3] = cos;
++
++    // Each squaring doubles the rotation. The first halving is intentional
++    while (--shift) {
++        QuatNormalize(&delta);
++        QuatMul(&delta, &delta, &delta);
++    }
++
++    QuatMul(pose, pose, &delta);
++    QuatNormalize(pose);
++}
++
++typedef struct
++{
++    Uint8 frames;
++    Uint8 gyro_bits[3];
++    Uint8 accel_bits[3];
++} Switch2_IMUFormat;
++
++// The gyro bits of the first frame are for a pose instead
++static const Switch2_IMUFormat switch2_imu_formats[] = {
++    { 1, { 32 }, { 32 } },
++    { 2, { 24, 22 }, { 22, 22 } },
++    { 3, { 22, 13, 14 }, { 14, 13, 14 } },
++    { 3, { 22, 16, 16 }, { 14, 13, 14 } },
++};
++
++typedef struct
++{
++    const Uint8 *data;
++    unsigned int pos; // in bits
++    bool fine_accel;
++    bool fine_gyro;
++    Uint32 counter; // at the end of the last decoded frame
++    Uint32 gap; // number of lost samples before the first frame
++} Switch2_IMUPacket;
++
++static Uint32 ReadIMUBits(Switch2_IMUPacket *packet, unsigned int bits)
++{
++    Uint64 value = 0;
++
++    for (unsigned int i = 0; i < bits; i++) {
++        unsigned int bit = packet->pos + i;
++
++        value |= (Uint64)((packet->data[bit >> 3] >> (bit & 7)) & 1) << i;
++    }
++    packet->pos += bits;
++    return (Uint32)value;
++}
++
++/*
++ * The pose is sent as the other three parts of the quaternion divided by the
++ * largest one, preceded by the index of the largest one and an unused bit.
++ */
++static void ReadIMUPose(Switch2_IMUPacket *packet, unsigned int bits, Switch2_Quat *pose)
++{
++    unsigned int part_bits = (bits * 3 - 2) / 3;
++    unsigned int largest = ReadIMUBits(packet, 3) & 3;
++
++    // An index of 0 means that W is the largest
++    pose->v[(largest + 3) & 3] = SWITCH2_ROT_ONE;
++    for (unsigned int i = 0; i < 3; i++) {
++        Uint64 part = ReadIMUBits(packet, part_bits);
++
++        // Values represent the middle of their range
++        part = ((part * 2 + 1) << SWITCH2_ROT_SHIFT) >> part_bits;
++        pose->v[(largest + i) & 3] = (Sint64)part - SWITCH2_ROT_ONE;
++    }
++
++    QuatNormalize(pose);
++}
++
++static void SendIMUSample(SDL_DriverSwitch2_Context *ctx, SDL_Joystick *joystick, Uint64 timestamp, const Sint64 speed[3], const Sint64 accel[3], Uint32 counter)
++{
++    const Switch2_IMU *imu = &ctx->imu;
++    Uint64 sensor_timestamp_ns = (Uint64)counter * imu->period_us * 1000;
++    float gyro_data[3];
++    float accel_data[3];
++    float tmp;
++
++    if (!ctx->sensors_enabled) {
++        return;
++    }
++
++    /*
++     * The controller's axes point right, toward the triggers, and up (out of
++     * the buttons/sticks). SDL's point right, up, and toward the player.
++     */
++    gyro_data[0] = (float)(speed[0] - imu->gyro_bias[0]) / SWITCH2_GYRO_ONE;
++    gyro_data[1] = (float)(speed[2] - imu->gyro_bias[2]) / SWITCH2_GYRO_ONE;
++    gyro_data[2] = -(float)(speed[1] - imu->gyro_bias[1]) / SWITCH2_GYRO_ONE;
++    accel_data[0] = (float)accel[0] / SWITCH2_ACCEL_ONE;
++    accel_data[1] = (float)accel[2] / SWITCH2_ACCEL_ONE;
++    accel_data[2] = -(float)accel[1] / SWITCH2_ACCEL_ONE;
++
++    switch (ctx->device->product_id) {
++    case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
++        if (ctx->device->parent) {
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO_L, sensor_timestamp_ns, gyro_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL_L, sensor_timestamp_ns, accel_data, 3);
++        } else {
++            tmp = -accel_data[0];
++            accel_data[0] = accel_data[2];
++            accel_data[2] = tmp;
++
++            tmp = -gyro_data[0];
++            gyro_data[0] = gyro_data[2];
++            gyro_data[2] = tmp;
++
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
++        }
++        break;
++    case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
++        if (ctx->device->parent) {
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO_R, sensor_timestamp_ns, gyro_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL_R, sensor_timestamp_ns, accel_data, 3);
++        } else {
++            tmp = accel_data[0];
++            accel_data[0] = -accel_data[2];
++            accel_data[2] = tmp;
++
++            tmp = gyro_data[0];
++            gyro_data[0] = -gyro_data[2];
++            gyro_data[2] = tmp;
++
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
++            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
++        }
++        break;
++    default:
++        SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
++        SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
++        break;
++    }
++}
++
++static void DecodeIMUFrame(SDL_DriverSwitch2_Context *ctx, SDL_Joystick *joystick, Uint64 timestamp, Switch2_IMUPacket *packet, const Switch2_IMUFormat *format, int frame, Uint32 samples)
++{
++    Switch2_IMU *imu = &ctx->imu;
++    unsigned int gyro_bits = format->gyro_bits[frame];
++    unsigned int accel_bits = format->accel_bits[frame];
++    Sint64 elapsed_us = (Sint64)samples * imu->period_us;
++    bool valid = true;
++    Sint64 rotation[3];
++    Sint64 speed[3] = { 0, 0, 0 };
++    Sint64 accel[3];
++    Sint64 accel_range;
++
++    if (frame == 0) {
++        Switch2_Quat pose;
++
++        elapsed_us += (Sint64)packet->gap * imu->period_us;
++        packet->counter += packet->gap;
++
++        ReadIMUPose(packet, gyro_bits, &pose);
++        valid = imu->pose_valid;
++        if (valid) {
++            QuatDelta(&imu->pose, &pose, rotation);
++            for (int i = 0; i < 3; i++) {
++                speed[i] = rotation[i] * (1000000 >> (SWITCH2_ROT_SHIFT - 24)) / elapsed_us;
++            }
++        }
++        imu->pose = pose;
++        imu->pose_valid = true;
++    } else {
++        Sint64 range = imu->gyro_range[packet->fine_gyro];
++
++        // The range is never more than one full rotation per frame
++        if (elapsed_us) {
++            range = SDL_min(range, (Sint64)SWITCH2_GYRO_2PI * 1000000 / elapsed_us);
++        }
++
++        for (int i = 0; i < 3; i++) {
++            Sint32 raw = SignExtend(ReadIMUBits(packet, gyro_bits), gyro_bits);
++
++            speed[i] = range * raw / (((Sint64)1 << (gyro_bits - 1)) - 1);
++            rotation[i] = speed[i] * elapsed_us / (1000000 >> (SWITCH2_ROT_SHIFT - 24));
++        }
++
++        if (imu->pose_valid) {
++            QuatRotate(&imu->pose, rotation);
++        }
++    }
++
++    accel_range = imu->accel_range[packet->fine_accel];
++    for (int i = 0; i < 3; i++) {
++        Sint64 raw = SignExtend(ReadIMUBits(packet, accel_bits), accel_bits);
++
++        accel[i] = raw * accel_range / (((Sint64)1 << (accel_bits - 1)) - 1);
++    }
++
++    packet->counter += samples;
++
++    /*
++     * If any samples were lost, the speed is the average since the last
++     * frame, so one event is enough to account for all of the rotation.
++     */
++    if (valid && samples) {
++        SendIMUSample(ctx, joystick, timestamp, speed, accel, packet->counter);
++    }
++}
++
++// Find how many of the samples that are left are part of the next frame
++static Uint32 GetIMUFrameSamples(Uint32 start, Uint32 end, Uint32 left, Uint32 frames)
++{
++    Uint32 samples = (left + frames - 1) / frames;
++    Uint32 boundary;
++
++    // Long frames only go up to a multiple of 16 samples
++    if (left - samples >= 20) {
++        boundary = (end - 20) & ~15u;
++        if (boundary >= start + samples) {
++            samples = boundary - start - 16 * SDL_min((boundary - (start + samples)) >> 4, 15u);
++        } else {
++            samples = end - start - 19;
++        }
++    }
++
++    return SDL_min(samples, left);
++}
++
++static void HandleIMUData(SDL_DriverSwitch2_Context *ctx, SDL_Joystick *joystick, Uint64 timestamp, const Uint8 *data)
++{
++    Switch2_IMUPacket packet;
++    const Switch2_IMUFormat *format = &switch2_imu_formats[data[3] & 3];
++    Uint32 counter = (data[0] | (data[1] << 8)) & SWITCH2_IMU_COUNTER_MASK;
++    Uint32 samples = (data[1] | (data[2] << 8)) >> 4;
++    Sint64 now = (Sint64)(SDL_GetTicksNS() / 1000);
++    Switch2_IMU *imu = &ctx->imu;
++    bool reset = !imu->started;
++
++    if (!imu->configured) {
++        return;
++    }
++
++    SDL_zero(packet);
++    packet.data = data;
++    packet.pos = 32;
++
++    if (imu->started) {
++        Uint32 elapsed = (counter - imu->counter) & SWITCH2_IMU_COUNTER_MASK;
++
++        if (samples == SWITCH2_IMU_SAMPLES_UNKNOWN) {
++            // The counter wrapped, so use the time to find how often
++            Uint32 wraps = 1;
++
++            if (now > imu->last_sample_us) {
++                Uint32 estimate = (Uint32)SDL_min((Sint64)SDL_MAX_UINT32, (now - imu->last_sample_us) / imu->period_us);
++
++                if (estimate > elapsed) {
++                    wraps = SDL_max((estimate - elapsed + 512) / 4096, 1u);
++                }
++            }
++            // Limit the time, which would otherwise overflow
++            samples = (SDL_min(wraps, 1024u) * 4096) | elapsed;
++        } else if (samples && elapsed < samples) {
++            reset = true;
++        } else if (samples && elapsed > samples) {
++            // There can't be lost samples from before they were taken
++            if ((Sint64)elapsed * imu->period_us > 10 * (now - imu->last_sample_us)) {
++                reset = true;
++            } else {
++                packet.gap = elapsed - samples;
++            }
++        }
++    }
++
++    if (reset) {
++        imu->counter = ((imu->counter & ~SWITCH2_IMU_COUNTER_MASK) | counter) - samples;
++        imu->last_sample_us = now - (Sint64)samples * imu->period_us;
++        imu->pose_valid = false;
++    }
++
++    if (((data[3] >> 2) & 3) == SWITCH2_IMU_NO_OFFSET) {
++        imu->synced = true;
++    }
++
++    packet.counter = imu->counter;
++    imu->counter += packet.gap + samples;
++    if (!imu->synced || !samples) {
++        return;
++    }
++
++    imu->started = true;
++    imu->last_sample_us += (Sint64)(packet.gap + samples) * imu->period_us;
++    // Follow the controller's clock without being affected by jitter
++    imu->last_sample_us += (now - imu->last_sample_us) / 64;
++
++    if (format->frames > 1) {
++        packet.fine_accel = ReadIMUBits(&packet, 1);
++        packet.fine_gyro = ReadIMUBits(&packet, 1);
++    }
++
++    for (int i = 0; i < format->frames; i++) {
++        Uint32 count = GetIMUFrameSamples(packet.counter, imu->counter, samples, format->frames - i);
++
++        DecodeIMUFrame(ctx, joystick, timestamp, &packet, format, i, count);
++        samples -= count;
++    }
++}
++
++static void CheckStatus(SDL_DriverSwitch2_Context *ctx, Uint8 status)
++{
++    bool high_temp = (status & SWITCH2_STATUS_HIGH_TEMP) != 0;
++
++    if (high_temp && !ctx->high_temp) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Controller reported a high temperature, rumble may be paused");
++    }
++    ctx->high_temp = high_temp;
++}
++
++static Uint32 ApplyRumbleCurve(const Switch2_RumbleCurve *curve, Uint32 amp)
++{
++    const Uint32 *input = switch2_rumble_curve_input;
++    int i = 1;
++
++    if (amp <= curve->min) {
++        return 0;
++    }
++
++    while (i < (int)SDL_arraysize(switch2_rumble_curve_input) - 1 && amp > input[i]) {
++        i++;
++    }
++
++    return curve->amp[i - 1] + (Uint32)((Uint64)(amp - input[i - 1]) *
++                                        (curve->amp[i] - curve->amp[i - 1]) / (input[i] - input[i - 1]));
++}
++
++/*
++ * Limit the amplitudes the same way that consoles do. The limits apply to each
++ * frequency as well as to both combined, since they drive the same actuator.
++ * They also depend on the previous frame, so this must be called exactly once
++ * for each one.
++ */
++static void NextHDRumbleFrame(Switch2_HDRumbleState *state, const Switch2_RumbleLimits *limits, Switch2_HDRumbleFrame *frame)
++{
++    Uint32 hi = (Uint32)((Uint64)state->weak * RUMBLE_ONE / SDL_MAX_UINT16);
++    Uint32 lo = (Uint32)((Uint64)state->strong * RUMBLE_ONE / SDL_MAX_UINT16);
++    Uint32 hi_max, lo_max, sum;
++
++    if (limits->boost_lo && state->prev_lo < RUMBLE_START && lo >= RUMBLE_START) {
++        lo = lo * 6 / 5;
++    }
++
++    sum = SDL_max(hi + lo, RUMBLE_ONE);
++    hi = (Uint32)((Uint64)hi * RUMBLE_SUM_MAX / sum);
++    lo = (Uint32)((Uint64)lo * RUMBLE_SUM_MAX / sum);
++
++    sum = SDL_max(hi + lo, RUMBLE_SUM_MIN);
++    hi_max = (Uint32)((Uint64)hi * RUMBLE_SUM_MAX / sum);
++    lo_max = (Uint32)((Uint64)lo * RUMBLE_SUM_MAX / sum);
++    hi = SDL_min(hi_max, ApplyRumbleCurve(&limits->hi, hi));
++    lo = SDL_min(lo_max, ApplyRumbleCurve(&limits->lo, lo));
++
++    if (!hi && lo) {
++        hi = RUMBLE_KEEPALIVE;
++    } else if (hi && !lo) {
++        lo = RUMBLE_KEEPALIVE;
++    }
++
++    sum = SDL_max(hi + lo, RUMBLE_SUM_MIN);
++    hi_max = (Uint32)((Uint64)hi * limits->hi.amp[3] / sum);
++    lo_max = (Uint32)((Uint64)lo * limits->lo.amp[3] / sum);
++    if (state->prev_hi) {
++        hi = SDL_min(hi, hi_max);
++    }
++    if (state->prev_lo) {
++        lo = SDL_min(lo, lo_max);
++    }
++
++    state->prev_hi = hi;
++    state->prev_lo = lo;
++
++    frame->hi_freq = RUMBLE_HI_FREQ;
++    frame->lo_freq = RUMBLE_LO_FREQ;
++    frame->hi_amp = (Uint16)(((Uint64)hi * RUMBLE_AMP_MAX + RUMBLE_ONE / 2) / RUMBLE_ONE);
++    frame->lo_amp = (Uint16)(((Uint64)lo * RUMBLE_AMP_MAX + RUMBLE_ONE / 2) / RUMBLE_ONE);
++}
++
++static void EncodeHDRumble(const Switch2_HDRumbleFrame *frame, Uint8 buffer[5])
++{
++    buffer[0] = (Uint8)frame->hi_freq;
++    buffer[1] = (Uint8)((frame->hi_freq >> 8) | (frame->hi_amp << 2));
++    buffer[2] = (Uint8)((frame->hi_amp >> 6) | (frame->lo_freq << 4));
++    buffer[3] = (Uint8)((frame->lo_freq >> 4) | (frame->lo_amp << 6));
++    buffer[4] = (Uint8)(frame->lo_amp >> 2);
++}
++
++// Returns the length of the reply's payload, which follows an 8 byte header
++static int SendCommand(SDL_DriverSwitch2_Context *ctx, Uint8 command, Uint8 subcommand, const void *payload, Uint8 length, Uint8 *reply, int reply_size)
++{
++    Uint8 packet[8 + 0x40] = { command, 0x91, 0x00, subcommand, 0x00, length, 0x00, 0x00 };
++    Uint8 buffer[0x50];
++    int res;
++
++    if (length > sizeof(packet) - 8) {
++        return -1;
++    }
++    if (length) {
++        SDL_memcpy(&packet[8], payload, length);
++    }
++
++    res = SendBulkData(ctx, packet, 8 + length);
++    if (res < 0) {
++        return res;
++    }
++
++    res = RecvBulkData(ctx, buffer, sizeof(buffer));
++    if (res < 0) {
++        return res;
++    }
++    if (res < 8 || buffer[0] != command || buffer[3] != subcommand || !(buffer[1] & 0x01)) {
++        return -1;
++    }
++
++    res -= 8;
++    if (reply) {
++        SDL_memcpy(reply, &buffer[8], SDL_min(res, reply_size));
++    }
++    return res;
++}
++
++static bool ReadFlash(SDL_DriverSwitch2_Context *ctx, Uint32 address, Uint8 size, Uint8 *out)
++{
++    Uint8 message[8] = { size, 0x7e, 0x00, 0x00, (Uint8)address, (Uint8)(address >> 8), (Uint8)(address >> 16), (Uint8)(address >> 24) };
++    Uint8 reply[0x48];
++    int res;
++
++    res = SendCommand(ctx, SWITCH2_CMD_FLASH, SWITCH2_SUBCMD_FLASH_READ, message, sizeof(message), reply, sizeof(reply));
++    if (res < 8 + size || reply[0] != size || SDL_memcmp(&reply[4], &message[4], 4) != 0) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read flash at 0x%" SDL_PRIx32, address);
++        return false;
++    }
++
++    SDL_memcpy(out, &reply[8], size);
++    return true;
++}
++
++static bool SendFeatures(SDL_DriverSwitch2_Context *ctx, Uint8 subcommand, Uint32 features)
++{
++    Uint8 message[4] = { (Uint8)features, (Uint8)(features >> 8), (Uint8)(features >> 16), (Uint8)(features >> 24) };
++
++    return SendCommand(ctx, SWITCH2_CMD_FEATSEL, subcommand, message, sizeof(message), NULL, 0) >= 0;
++}
++
++static bool SetRumbleParams(SDL_DriverSwitch2_Context *ctx)
++{
++    /*
++     * The first byte enables the controller's thermal protection for its
++     * actuators. It must never be 0, since that could let them overheat.
++     * The flash data is sent as zeros if it couldn't be read. Consoles use
++     * the same values as these for everything else.
++     */
++    Uint8 message[20] = { 1 };
++
++    message[9] = 0x35;
++    message[11] = 0x46;
++    SDL_memcpy(&message[1], ctx->rumble_params, sizeof(ctx->rumble_params));
++    return SendCommand(ctx, SWITCH2_CMD_VIBRATE, SWITCH2_SUBCMD_VIBRATE_SET_PARAMS, message, sizeof(message), NULL, 0) >= 0;
++}
++
++static bool NeedsIMUFIFOReset(SDL_DriverSwitch2_Context *ctx)
++{
++    if (ctx->imu_type != SWITCH2_IMU_TYPE_FIFO_RESET) {
++        return false;
++    }
++    if (IsJoyCon(ctx)) {
++        return ctx->firmware_version <= 0x010013;
++    }
++    return ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_PRO && ctx->firmware_version <= 0x010108;
++}
++
++// Transfer data directly to or from the IMU, starting with a register address
++static int IMUTransfer(SDL_DriverSwitch2_Context *ctx, Uint8 reg, Uint8 value, Uint8 size, Uint8 *reply, int reply_size)
++{
++    Uint8 message[11] = { SWITCH2_FEATURE_IMU, 0, 0, 0, size, 2, 1, 0, reg, value };
++
++    return SendCommand(ctx, SWITCH2_CMD_FEATSEL, SWITCH2_SUBCMD_FEATSEL_TRANSFER, message, 8 + size, reply, reply_size);
++}
++
++static void ResetIMUFIFO(SDL_DriverSwitch2_Context *ctx)
++{
++    Uint8 reply[0x10];
++    Uint8 fifo_ctrl;
++    int res;
++
++    // Without the current value, it isn't safe to change it
++    res = IMUTransfer(ctx, SWITCH2_IMU_REG_FIFO_CTRL | SWITCH2_IMU_REG_READ, 0, 2, reply, sizeof(reply));
++    if (res < 10 || reply[4] != 2) {
++        return;
++    }
++    fifo_ctrl = reply[9] & ~SWITCH2_IMU_FIFO_MODE_MASK;
++
++    IMUTransfer(ctx, SWITCH2_IMU_REG_FIFO_CTRL, fifo_ctrl, 2, NULL, 0);
++    IMUTransfer(ctx, SWITCH2_IMU_REG_FIFO_STATUS | SWITCH2_IMU_REG_READ, 0, 3, NULL, 0);
++    IMUTransfer(ctx, SWITCH2_IMU_REG_FIFO_CTRL, fifo_ctrl | SWITCH2_IMU_FIFO_CONTINUOUS, 2, NULL, 0);
++}
++
++static void ReadStickData(SDL_DriverSwitch2_Context *ctx, int index)
++{
++    static const Uint32 model_addr[2] = { SWITCH2_FLASH_ADDR_PRIMARY_MODEL, SWITCH2_FLASH_ADDR_SECONDARY_MODEL };
++    static const Uint32 factory_addr[2] = { SWITCH2_FLASH_ADDR_FACTORY_PRIMARY_CALIB, SWITCH2_FLASH_ADDR_FACTORY_SECONDARY_CALIB };
++    static const Uint32 user_addr[2] = { SWITCH2_FLASH_ADDR_USER_PRIMARY_CALIB, SWITCH2_FLASH_ADDR_USER_SECONDARY_CALIB };
++    Uint8 data[SWITCH2_FLASH_SIZE_STICK_MODEL];
++
++    if (ReadFlash(ctx, model_addr[index], SWITCH2_FLASH_SIZE_STICK_MODEL, data)) {
++        ParseStickModel(&ctx->stick_model[index], data);
++    }
++    if (ReadFlash(ctx, factory_addr[index], SWITCH2_FLASH_SIZE_FACTORY_AXIS_CALIB, data)) {
++        ParseStickCalibration(&ctx->factory_calib[index], data);
++    }
++    if (ReadFlash(ctx, user_addr[index], SWITCH2_FLASH_SIZE_USER_AXIS_CALIB, data) &&
++        (data[0] | (data[1] << 8)) == SWITCH2_USER_CALIB_MAGIC) {
++        ParseStickCalibration(&ctx->user_calib[index], &data[2]);
++    }
+ }
+ 
+ static bool UpdateSlotLED(SDL_DriverSwitch2_Context *ctx)
+@@ -261,34 +1369,6 @@ static bool UpdateSlotLED(SDL_DriverSwitch2_Context *ctx)
+     return (RecvBulkData(ctx, reply, sizeof(reply)) > 0);
+ }
+ 
+-static int ReadFlashBlock(SDL_DriverSwitch2_Context *ctx, Uint32 address, Uint8 *out)
+-{
+-    Uint8 flash_read_command[] = {
+-        0x02, 0x91, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00,
+-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+-    };
+-    Uint8 buffer[0x50] = {0};
+-    int res;
+-
+-    flash_read_command[12] = (Uint8)address;
+-    flash_read_command[13] = (Uint8)(address >> 8);
+-    flash_read_command[14] = (Uint8)(address >> 16);
+-    flash_read_command[15] = (Uint8)(address >> 24);
+-
+-    res = SendBulkData(ctx, flash_read_command, sizeof(flash_read_command));
+-    if (res < 0) {
+-        return res;
+-    }
+-
+-    res = RecvBulkData(ctx, buffer, sizeof(buffer));
+-    if (res < 0) {
+-        return res;
+-    }
+-
+-    SDL_memcpy(out, &buffer[0x10], 0x40);
+-    return 0;
+-}
+-
+ static void SDLCALL SDL_PlayerLEDHintChanged(void *userdata, const char *name, const char *oldValue, const char *hint)
+ {
+     SDL_DriverSwitch2_Context *ctx = (SDL_DriverSwitch2_Context *)userdata;
+@@ -404,144 +1484,119 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
+     }
+     ctx->interface_claimed = true;
+ 
+-    const Uint8 *init_sequence[] = {
+-        (Uint8[]) { // Unknown purpose
+-            0x7, 0x91, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0,
+-        },
+-        (Uint8[]) { // Set feature output bit mask
+-            0x0c, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00
+-        },
+-        (Uint8[]) { // Unknown purpose
+-            0x11, 0x91, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0,
+-        },
+-        (Uint8[]) { // Set rumble data?
+-            0x0a, 0x91, 0x00, 0x08, 0x00, 0x14, 0x00, 0x00,
+-            0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+-            0xff, 0x35, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00,
+-            0x00, 0x00, 0x00, 0x00
+-        },
+-        (Uint8[]) { // Enable feature output bits
+-            0x0c, 0x91, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00
+-        },
+-        (Uint8[]) { // Unknown purpose
+-            0x01, 0x91, 0x0, 0xc, 0x0, 0x0, 0x0, 0x0,
+-        },
+-        (Uint8[]) { // Enable rumble
+-            0x01, 0x91, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0,
+-        },
+-        (Uint8[]) { // Enable grip buttons on charging grip
+-            0x8, 0x91, 0x0, 0x2, 0x0, 0x4, 0x0, 0x0, 0x01, 0x0, 0x0, 0x0,
+-        },
+-        NULL, // Sentinel
+-    };
++    Uint8 data[SWITCH2_FLASH_SIZE_STICK_MODEL];
++    Uint8 reply[0x40];
++    Uint32 features = SWITCH2_FEATURE_BUTTONS | SWITCH2_FEATURE_ANALOG | SWITCH2_FEATURE_IMU | SWITCH2_FEATURE_RUMBLE;
++    bool is_joycon = IsJoyCon(ctx);
++    Uint8 report_format = SDL_GAMEPAD_SWITCH2_REPORT_UNIFIED;
+ 
+-    unsigned char calibration_data[0x40] = {0};
+-
+-    res = ReadFlashBlock(ctx, 0x13000, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read serial number: %d", res);
+-    } else {
+-        char serial[0x11] = {0};
+-        SDL_strlcpy(serial, (char*)&calibration_data[2], sizeof(serial));
++    if (ReadFlash(ctx, SWITCH2_FLASH_ADDR_SERIAL, SWITCH2_FLASH_SIZE_SERIAL, data)) {
++        char serial[SWITCH2_FLASH_SIZE_SERIAL + 1] = { 0 };
++        SDL_memcpy(serial, data, SWITCH2_FLASH_SIZE_SERIAL);
+         HIDAPI_SetDeviceSerial(device, serial);
+     }
+ 
+-    res = ReadFlashBlock(ctx, 0x13040, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read factory calibration data: %d", res);
++    res = SendCommand(ctx, SWITCH2_CMD_FW_INFO, SWITCH2_SUBCMD_FW_INFO_GET, NULL, 0, reply, sizeof(reply));
++    if (res >= 12) {
++        ctx->firmware_version = (reply[0] << 16) | (reply[1] << 8) | reply[2];
+     } else {
+-        ctx->gyro_bias_x = *(float*)&calibration_data[4];
+-        ctx->gyro_bias_y = *(float*)&calibration_data[8];
+-        ctx->gyro_bias_z = *(float*)&calibration_data[12];
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't get firmware version");
+     }
+ 
+-    res = ReadFlashBlock(ctx, 0x13080, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read factory calibration data: %d", res);
+-    } else {
+-        ParseStickCalibration(&ctx->left_stick, &calibration_data[0x28]);
++    if (ReadFlash(ctx, SWITCH2_FLASH_ADDR_DEVICE_INFO, SWITCH2_FLASH_SIZE_DEVICE_INFO, data)) {
++        ctx->hw_revision = data[SWITCH2_HW_REVISION_OFFSET] | (data[SWITCH2_HW_REVISION_OFFSET + 1] << 8);
+     }
+ 
+-    res = ReadFlashBlock(ctx, 0x130C0, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read factory calibration data: %d", res);
+-    } else {
+-        ParseStickCalibration(&ctx->right_stick, &calibration_data[0x28]);
++    ReadStickData(ctx, 0);
++    if (!is_joycon) {
++        ReadStickData(ctx, 1);
+     }
+ 
+-    res = ReadFlashBlock(ctx, 0x13100, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read factory calibration data: %d", res);
+-    } else {
+-        ctx->accel_bias_x = *(float*)&calibration_data[12];
+-        ctx->accel_bias_y = *(float*)&calibration_data[16];
+-        ctx->accel_bias_z = *(float*)&calibration_data[20];
++    if (device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER &&
++        ReadFlash(ctx, SWITCH2_FLASH_ADDR_FACTORY_TRIGGER_CALIB, SWITCH2_FLASH_SIZE_FACTORY_TRIGGER_CALIB, data) &&
++        (data[0] != 0xFF || data[1] != 0xFF)) {
++        ctx->left_trigger_zero = data[0];
++        ctx->right_trigger_zero = data[1];
++        ctx->trigger_zero_valid = true;
+     }
+ 
+-    if (device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER) {
+-        res = ReadFlashBlock(ctx, 0x13140, calibration_data);
+-        if (res < 0) {
+-            SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read factory calibration data: %d", res);
+-        } else {
+-            ctx->left_trigger_zero = calibration_data[0];
+-            ctx->right_trigger_zero = calibration_data[1];
++    ctx->gyro_bias_valid = ReadFlash(ctx, SWITCH2_FLASH_ADDR_GYRO_BIAS, SWITCH2_FLASH_SIZE_GYRO_BIAS, ctx->gyro_bias_data);
++    ctx->accel_reference_valid = ReadFlash(ctx, SWITCH2_FLASH_ADDR_ACCEL_REFERENCE, SWITCH2_FLASH_SIZE_ACCEL_REFERENCE, ctx->accel_reference_data);
++    if (ReadFlash(ctx, SWITCH2_FLASH_ADDR_RUMBLE_PARAMS, SWITCH2_FLASH_SIZE_RUMBLE_PARAMS, data)) {
++        SDL_memcpy(ctx->rumble_params, data, sizeof(ctx->rumble_params));
++    }
++
++    if (!SendFeatures(ctx, SWITCH2_SUBCMD_FEATSEL_SET_MASK, features)) {
++        return SDL_SetError("Couldn't select controller features");
++    }
++
++    res = SendCommand(ctx, SWITCH2_CMD_IMU, SWITCH2_SUBCMD_IMU_GET_CONFIG, NULL, 0, reply, sizeof(reply));
++    if (res >= 0) {
++        ParseIMUConfig(ctx, reply, SDL_min(res, (int)sizeof(reply)));
++    }
++
++    if (!SetRumbleParams(ctx)) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't set rumble parameters");
++    }
++
++    // Rumble also appears to be unreliable without this
++    res = SendCommand(ctx, SWITCH2_CMD_IMU, SWITCH2_SUBCMD_IMU_GET_INFO, NULL, 0, reply, sizeof(reply));
++    if (res >= 4) {
++        ctx->imu_type = reply[0];
++    }
++
++    if (NeedsIMUFIFOReset(ctx)) {
++        ResetIMUFIFO(ctx);
++    }
++
++    if (!SendFeatures(ctx, SWITCH2_SUBCMD_FEATSEL_ENABLE, features)) {
++        return SDL_SetError("Couldn't enable controller features");
++    }
++
++    if (is_joycon) {
++        const Uint8 enable[4] = { 0x01, 0x00, 0x00, 0x00 };
++
++        if (SendCommand(ctx, SWITCH2_CMD_GRIP, SWITCH2_SUBCMD_GRIP_ENABLE_BUTTONS, enable, sizeof(enable), NULL, 0) < 0) {
++            return SDL_SetError("Couldn't enable grip buttons");
+         }
+     }
+ 
+-    res = ReadFlashBlock(ctx, 0x1FC040, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read user calibration data: %d", res);
+-    } else if (calibration_data[0] == 0xb2 && calibration_data[1] == 0xa1) {
+-        ParseStickCalibration(&ctx->left_stick, &calibration_data[2]);
+-    }
+-
+-    res = ReadFlashBlock(ctx, 0x1FC080, calibration_data);
+-    if (res < 0) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Couldn't read user calibration data: %d", res);
+-    } else if (calibration_data[0] == 0xb2 && calibration_data[1] == 0xa1) {
+-        ParseStickCalibration(&ctx->right_stick, &calibration_data[2]);
+-    }
+-
+-    for (int i = 0; init_sequence[i]; i++) {
+-        res = SendBulkData(ctx, init_sequence[i], init_sequence[i][5] + 8);
+-        if (res < 0) {
+-            return SDL_SetError("Couldn't send initialization data: %d\n", res);
+-        }
+-        RecvBulkData(ctx, calibration_data, 0x40);
+-    }
+-
+-    Uint8 set_report_format[] = {
+-        0x03, 0x91, 0x00, 0x0a, 0x00, 0x04, 0x00, 0x00,
+-        SDL_GAMEPAD_SWITCH2_REPORT_UNIFIED, 0x00, 0x00, 0x00
+-    };
+     switch (device->product_id) {
+     case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
+-        set_report_format[8] = SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_LEFT;
++        report_format = SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_LEFT;
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
+-        set_report_format[8] = SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_RIGHT;
++        report_format = SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_RIGHT;
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
+-        set_report_format[8] = SDL_GAMEPAD_SWITCH2_REPORT_PRO;
++        report_format = SDL_GAMEPAD_SWITCH2_REPORT_PRO;
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
+-        set_report_format[8] = SDL_GAMEPAD_SWITCH2_REPORT_GAMECUBE;
++        report_format = SDL_GAMEPAD_SWITCH2_REPORT_GAMECUBE;
+         break;
+     }
+-    res = SendBulkData(ctx, set_report_format, 12);
+-    if (res < 0) {
+-        return SDL_SetError("Couldn't send set report format data: %d\n", res);
+-    }
+-    RecvBulkData(ctx, calibration_data, 0x40);
++    {
++        const Uint8 format[4] = { report_format, 0x00, 0x00, 0x00 };
+ 
+-    res = SendBulkData(ctx, (Uint8[]) { // Start output
+-        0x03, 0x91, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00,
+-        0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+-    } , 16);
+-    if (res < 0) {
+-        return SDL_SetError("Couldn't send start data: %d\n", res);
++        if (SendCommand(ctx, SWITCH2_CMD_INIT, SWITCH2_SUBCMD_INIT_SELECT_REPORT, format, sizeof(format), NULL, 0) < 0) {
++            return SDL_SetError("Couldn't set report format");
++        }
++    }
++
++    SetupStick(ctx, 0);
++    if (!is_joycon) {
++        SetupStick(ctx, 1);
++    }
++    SetupGyroBias(ctx);
++
++    {
++        // The last 6 bytes are the console's Bluetooth address, which USB doesn't need
++        const Uint8 start[8] = { 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
++
++        if (SendCommand(ctx, SWITCH2_CMD_INIT, SWITCH2_SUBCMD_INIT_USB, start, sizeof(start), NULL, 0) < 0) {
++            return SDL_SetError("Couldn't start controller");
++        }
+     }
+-    RecvBulkData(ctx, calibration_data, 0x40);
+ 
+     return true;
+ }
+@@ -567,16 +1622,13 @@ static bool HIDAPI_DriverSwitch2_InitDevice(SDL_HIDAPI_Device *device)
+         }
+     }
+ 
+-    ctx->sensor_ts_coeff = 10000;
+-    ctx->gyro_coeff = 34.8f;
+-
+     // Sometimes the device handle isn't available during enumeration so we don't get the device name, so set it explicitly
+     switch (device->product_id) {
+     case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
+         HIDAPI_SetDeviceName(device, "Nintendo GameCube Controller");
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
+-        HIDAPI_SetDeviceName(device, "Nintendo Switch Pro Controller");
++        HIDAPI_SetDeviceName(device, "Nintendo Switch 2 Pro Controller");
+         break;
+     default:
+         break;
+@@ -612,27 +1664,28 @@ static bool HIDAPI_DriverSwitch2_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joy
+                         SDL_PlayerLEDHintChanged, ctx);
+ 
+     // Initialize the joystick capabilities
+-    if (!ctx->device->parent) {
+-        SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 800.0f);
+-        SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, 800.0f);
++    float sensor_rate = ctx->imu.configured ? 1000000.0f / ctx->imu.period_us : 0.0f;
++    if (!ctx->device->parent && ctx->imu.configured) {
++        SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, sensor_rate);
++        SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, sensor_rate);
+     }
+     switch (device->product_id) {
+     case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
+         joystick->nbuttons = SDL_GAMEPAD_NUM_SWITCH2_GAMECUBE_BUTTONS;
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
+-        if (ctx->device->parent) {
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO_L, 800.0f);
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL_L, 800.0f);
++        if (ctx->device->parent && ctx->imu.configured) {
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO_L, sensor_rate);
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL_L, sensor_rate);
+         }
+         joystick->nbuttons = SDL_GAMEPAD_NUM_SWITCH2_JOYCON_BUTTONS;
+         break;
+     case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
+-        if (ctx->device->parent) {
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 800.0f);
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, 800.0f);
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO_R, 800.0f);
+-            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL_R, 800.0f);
++        if (ctx->device->parent && ctx->imu.configured) {
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, sensor_rate);
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, sensor_rate);
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO_R, sensor_rate);
++            SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL_R, sensor_rate);
+         }
+         joystick->nbuttons = SDL_GAMEPAD_NUM_SWITCH2_JOYCON_BUTTONS;
+         break;
+@@ -646,9 +1699,6 @@ static bool HIDAPI_DriverSwitch2_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joy
+     joystick->naxes = SDL_GAMEPAD_AXIS_COUNT;
+     joystick->nhats = 1;
+ 
+-    ctx->rumble_hi_freq = 0x187;
+-    ctx->rumble_lo_freq = 0x112;
+-
+     // Set up for vertical mode
+     ctx->vertical_mode = SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_VERTICAL_JOY_CONS, false);
+ 
+@@ -659,11 +1709,22 @@ static bool HIDAPI_DriverSwitch2_RumbleJoystick(SDL_HIDAPI_Device *device, SDL_J
+ {
+     SDL_DriverSwitch2_Context *ctx = (SDL_DriverSwitch2_Context *)device->context;
+ 
+-    if (low_frequency_rumble != ctx->rumble_lo_amp || high_frequency_rumble != ctx->rumble_hi_amp) {
+-        ctx->rumble_lo_amp = low_frequency_rumble;
+-        ctx->rumble_hi_amp = high_frequency_rumble;
+-        ctx->rumble_updated = true;
++    switch (device->product_id) {
++    case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
++        // Consoles alternate between off and on frames for full rumble, so the motor should be on at most half of the time
++        ctx->gc_rumble_amplitude = SDL_max(low_frequency_rumble, (Uint16)(high_frequency_rumble >> 1)) >> 1;
++        break;
++    case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
++        // Each actuator has its own limit, so using a different one for each magnitude lets both of them be at full strength at once
++        ctx->hd_rumble[0].strong = low_frequency_rumble;
++        ctx->hd_rumble[1].weak = high_frequency_rumble;
++        break;
++    default:
++        ctx->hd_rumble[0].weak = high_frequency_rumble;
++        ctx->hd_rumble[0].strong = low_frequency_rumble;
++        break;
+     }
++    ctx->rumble_updated = true;
+ 
+     return true;
+ }
+@@ -682,21 +1743,7 @@ static Uint32 HIDAPI_DriverSwitch2_GetJoystickCapabilities(SDL_HIDAPI_Device *de
+ static bool HIDAPI_DriverSwitch2_SetJoystickSensorsEnabled(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, bool enabled)
+ {
+     SDL_DriverSwitch2_Context *ctx = (SDL_DriverSwitch2_Context *)device->context;
+-    if (ctx->sensors_ready) {
+-        Uint8 data[] = {
+-                0x0c, 0x91, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x23, 0x00, 0x00, 0x00
+-        };
+-        unsigned char reply[12] = {0};
+ 
+-        if (enabled) {
+-            data[8] |= 4;
+-        }
+-        int res = SendBulkData(ctx, data, sizeof(data));
+-        if (res < 0) {
+-            return SDL_SetError("Couldn't set sensors enabled: %d\n", res);
+-        }
+-        RecvBulkData(ctx, reply, sizeof(reply));
+-    }
+     ctx->sensors_enabled = enabled;
+     return true;
+ }
+@@ -740,53 +1787,9 @@ static void HandleGameCubeUnifiedState(Uint64 timestamp, SDL_Joystick *joystick,
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SWITCH2_GAMECUBE_LEFT_SHOULDER, ((data[7] & 0x80) != 0));
+     }
+ 
+-    MapTriggerAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+-        ctx->left_trigger_zero,
+-        data[61]
+-    );
+-    MapTriggerAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+-        ctx->right_trigger_zero,
+-        data[62]
+-    );
+-
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[11] | ((data[12] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[12] >> 4) | (data[13] << 4)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->right_stick.x,
+-        (float) (data[14] | ((data[15] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->right_stick.y,
+-        (float)((data[15] >> 4) | (data[16] << 4)),
+-        true
+-    );
++    SendTriggers(timestamp, joystick, ctx, &data[61]);
++    SendStick(timestamp, joystick, ctx, 0, &data[11], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
++    SendStick(timestamp, joystick, ctx, 1, &data[14], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static void HandleGameCubeState(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -828,53 +1831,9 @@ static void HandleGameCubeState(Uint64 timestamp, SDL_Joystick *joystick, SDL_Dr
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SWITCH2_GAMECUBE_C, ((data[5] & 0x10) != 0));
+     }
+ 
+-    MapTriggerAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+-        ctx->left_trigger_zero,
+-        data[13]
+-    );
+-    MapTriggerAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+-        ctx->right_trigger_zero,
+-        data[14]
+-    );
+-
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->right_stick.x,
+-        (float) (data[9] | ((data[10] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->right_stick.y,
+-        (float)((data[10] >> 4) | (data[11] << 4)),
+-        true
+-    );
++    SendTriggers(timestamp, joystick, ctx, &data[13]);
++    SendStick(timestamp, joystick, ctx, 0, &data[6], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
++    SendStick(timestamp, joystick, ctx, 1, &data[9], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static void HandleCombinedControllerUnifiedStateL(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -912,22 +1871,7 @@ static void HandleCombinedControllerUnifiedStateL(Uint64 timestamp, SDL_Joystick
+     Sint16 axis = (data[7] & 0x80) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[11] | ((data[12] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[12] >> 4) | (data[13] << 4)),
+-        true
+-    );
++    SendStick(timestamp, joystick, ctx, 0, &data[11], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
+ }
+ 
+ static void HandleCombinedControllerStateL(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -962,22 +1906,7 @@ static void HandleCombinedControllerStateL(Uint64 timestamp, SDL_Joystick *joyst
+     Sint16 axis = (data[3] & 0x20) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
++    SendStick(timestamp, joystick, ctx, 0, &data[6], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
+ }
+ 
+ static void HandleMiniControllerUnifiedStateL(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1000,22 +1929,11 @@ static void HandleMiniControllerUnifiedStateL(Uint64 timestamp, SDL_Joystick *jo
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SWITCH2_JOYCON_LEFT_PADDLE2, ((data[7] & 0x80) != 0));
+     }
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.y,
+-        (float) ((data[12] >> 4) | (data[13] << 4)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.x,
+-        (float) (data[11] | ((data[12] & 0x0F) << 8)),
+-        true
+-    );
++    Sint16 x, y;
++
++    HIDAPI_NintendoProcessStick(&ctx->sticks[0], &data[11], &x, &y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, -y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTY, -x);
+ }
+ 
+ static void HandleMiniControllerStateL(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1037,22 +1955,11 @@ static void HandleMiniControllerStateL(Uint64 timestamp, SDL_Joystick *joystick,
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, ((data[4] & 0x80) != 0));
+     }
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
++    Sint16 x, y;
++
++    HIDAPI_NintendoProcessStick(&ctx->sticks[0], &data[6], &x, &y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, -y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTY, -x);
+ }
+ 
+ static void HandleCombinedControllerUnifiedStateR(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1079,22 +1986,7 @@ static void HandleCombinedControllerUnifiedStateR(Uint64 timestamp, SDL_Joystick
+     Sint16 axis = (data[5] & 0x80) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->left_stick.x,
+-        (float) (data[14] | ((data[15] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->left_stick.y,
+-        (float)((data[15] >> 4) | (data[16] << 4)),
+-        true
+-    );
++    SendStick(timestamp, joystick, ctx, 0, &data[14], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static void HandleCombinedControllerStateR(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1118,22 +2010,7 @@ static void HandleCombinedControllerStateR(Uint64 timestamp, SDL_Joystick *joyst
+     Sint16 axis = (data[3] & 0x20) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
++    SendStick(timestamp, joystick, ctx, 0, &data[6], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static void HandleMiniControllerUnifiedStateR(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1156,22 +2033,11 @@ static void HandleMiniControllerUnifiedStateR(Uint64 timestamp, SDL_Joystick *jo
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SWITCH2_JOYCON_C, ((data[6] & 0x40) != 0));
+     }
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.y,
+-        (float)((data[15] >> 4) | (data[16] << 4)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.x,
+-        (float) (data[14] | ((data[15] & 0x0F) << 8)),
+-        false
+-    );
++    Sint16 x, y;
++
++    HIDAPI_NintendoProcessStick(&ctx->sticks[0], &data[14], &x, &y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTY, x);
+ }
+ 
+ static void HandleMiniControllerStateR(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1194,22 +2060,11 @@ static void HandleMiniControllerStateR(Uint64 timestamp, SDL_Joystick *joystick,
+         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, ((data[4] & 0x80) != 0));
+     }
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
++    Sint16 x, y;
++
++    HIDAPI_NintendoProcessStick(&ctx->sticks[0], &data[6], &x, &y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, y);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTY, x);
+ }
+ 
+ static void HandleSwitchProUnifiedState(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1265,38 +2120,8 @@ static void HandleSwitchProUnifiedState(Uint64 timestamp, SDL_Joystick *joystick
+     axis = (data[7] & 0x80) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[11] | ((data[12] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[12] >> 4) | (data[13] << 4)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->right_stick.x,
+-        (float) (data[14] | ((data[15] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->right_stick.y,
+-        (float)((data[15] >> 4) | (data[16] << 4)),
+-        true
+-    );
++    SendStick(timestamp, joystick, ctx, 0, &data[11], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
++    SendStick(timestamp, joystick, ctx, 1, &data[14], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static void HandleSwitchProState(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+@@ -1349,57 +2174,20 @@ static void HandleSwitchProState(Uint64 timestamp, SDL_Joystick *joystick, SDL_D
+     axis = (data[4] & 0x20) ? 32767 : -32768;
+     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
+ 
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTX,
+-        &ctx->left_stick.x,
+-        (float) (data[6] | ((data[7] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_LEFTY,
+-        &ctx->left_stick.y,
+-        (float) ((data[7] >> 4) | (data[8] << 4)),
+-        true
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->right_stick.x,
+-        (float) (data[9] | ((data[10] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->right_stick.y,
+-        (float)((data[10] >> 4) | (data[11] << 4)),
+-        true
+-    );
+-}
+-
+-static void EncodeHDRumble(Uint16 high_freq, Uint16 high_amp, Uint16 low_freq, Uint16 low_amp, Uint8 rumble_data[5])
+-{
+-    rumble_data[0] = (Uint8)(high_freq & 0xFF);
+-    rumble_data[1] = (Uint8)(((high_amp >> 4) & 0xfc) | ((high_freq >> 8) & 0x03));
+-    rumble_data[2] = (Uint8)((high_amp >> 12) | (low_freq << 4));
+-    rumble_data[3] = (Uint8)((low_amp & 0xc0) | ((low_freq >> 4) & 0x3f));
+-    rumble_data[4] = (Uint8)(low_amp >> 8);
++    SendStick(timestamp, joystick, ctx, 0, &data[6], SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
++    SendStick(timestamp, joystick, ctx, 1, &data[9], SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+ }
+ 
+ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+ {
+-    if (!ctx->rumble_updated && !ctx->rumble_lo_amp && !ctx->rumble_hi_amp) {
++    if (!ctx->rumble_updated && !ctx->rumble_active) {
+         return true;
+     }
+ 
+     Uint64 timestamp = SDL_GetTicks();
+     Uint64 interval = RUMBLE_INTERVAL;
++    Switch2_HDRumbleFrame frame;
++    bool active;
+ 
+     if (timestamp < ctx->rumble_timestamp) {
+         return true;
+@@ -1410,47 +2198,52 @@ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+     }
+ 
+     unsigned char rumble_data[64] = {0};
+-    if (ctx->device->product_id == USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER) {
+-        Uint16 rumble_max = SDL_max(ctx->rumble_lo_amp, ctx->rumble_hi_amp);
++    rumble_data[0x01] = 0x50 | (ctx->rumble_seq & 0xf);
++    switch (ctx->device->product_id) {
++    case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
+         rumble_data[0x00] = 0x3;
+-        rumble_data[1] = 0x50 | (ctx->rumble_seq & 0xf);
+-        if (rumble_max == 0) {
+-            rumble_data[2] = 2;
+-            ctx->rumble_error = 0;
++        if (ctx->gc_rumble_amplitude == 0) {
++            rumble_data[0x02] = GC_RUMBLE_STOP;
++            ctx->gc_rumble_error = 0;
++            active = false;
+         } else {
+-            if (ctx->rumble_error < rumble_max) {
+-                rumble_data[2] = 1;
+-                ctx->rumble_error += UINT16_MAX - rumble_max;
++            if (ctx->gc_rumble_error < ctx->gc_rumble_amplitude) {
++                rumble_data[0x02] = GC_RUMBLE_ON;
++                ctx->gc_rumble_error += SDL_MAX_UINT16 - ctx->gc_rumble_amplitude;
+             } else {
+-                rumble_data[2] = 0;
+-                ctx->rumble_error -= rumble_max;
++                rumble_data[0x02] = GC_RUMBLE_OFF;
++                ctx->gc_rumble_error -= ctx->gc_rumble_amplitude;
+             }
++            active = true;
+         }
+-    } else {
+-        // Rumble can get so strong that it might be dangerous to the controller...
+-        // This is a game controller, not a massage device, so let's clamp it somewhat
+-        Uint16 low_amp = (Uint16)((int)ctx->rumble_lo_amp * RUMBLE_MAX / UINT16_MAX);
+-        Uint16 high_amp = (Uint16)((int)ctx->rumble_hi_amp * RUMBLE_MAX / UINT16_MAX);
+-        rumble_data[0x01] = 0x50 | (ctx->rumble_seq & 0xf);
+-        EncodeHDRumble(ctx->rumble_hi_freq, high_amp, ctx->rumble_lo_freq, low_amp, &rumble_data[0x02]);
+-        switch (ctx->device->product_id) {
+-        case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
+-        case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
+-            if (ctx->device->parent) {
+-                // FIXME: This shouldn't be necessary, but the rumble thread appears to back up if we don't do this
+-                interval *= 2;
+-            }
+-            rumble_data[0] = 0x1;
+-            break;
+-        case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
+-            rumble_data[0] = 0x2;
+-            SDL_memcpy(&rumble_data[0x11], &rumble_data[0x01], 6);
+-            break;
++        break;
++    case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
++        // The Pro Controller has an actuator on each side that can be controlled individually
++        rumble_data[0x00] = 0x2;
++        NextHDRumbleFrame(&ctx->hd_rumble[0], &switch2_procon_rumble_limits, &frame);
++        EncodeHDRumble(&frame, &rumble_data[0x02]);
++        active = frame.hi_amp || frame.lo_amp;
++
++        rumble_data[0x11] = 0x50 | (ctx->rumble_seq & 0xf);
++        NextHDRumbleFrame(&ctx->hd_rumble[1], &switch2_procon_rumble_limits, &frame);
++        EncodeHDRumble(&frame, &rumble_data[0x12]);
++        active |= frame.hi_amp || frame.lo_amp;
++        break;
++    default:
++        if (ctx->device->parent) {
++            // FIXME: This shouldn't be necessary, but the rumble thread appears to back up if we don't do this
++            interval *= 2;
+         }
++        rumble_data[0x00] = 0x1;
++        NextHDRumbleFrame(&ctx->hd_rumble[0], &switch2_joycon_rumble_limits, &frame);
++        EncodeHDRumble(&frame, &rumble_data[0x02]);
++        active = frame.hi_amp || frame.lo_amp;
++        break;
+     }
+     ctx->rumble_seq++;
+     ctx->rumble_updated = false;
+-    if (!ctx->rumble_lo_amp && !ctx->rumble_hi_amp) {
++    ctx->rumble_active = active;
++    if (!active) {
+         ctx->rumble_timestamp = 0;
+     } else {
+         if (!ctx->rumble_timestamp) {
+@@ -1468,10 +2261,8 @@ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+ static void HIDAPI_DriverSwitch2_HandleStatePacket(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+ {
+     Uint64 timestamp = SDL_GetTicksNS();
+-    float accel_data[3];
+-    float gyro_data[3];
+-    bool sensor_data_ok = false;
+-    Uint64 sensor_timestamp_ns = 0;
++    bool handled = false;
++    bool is_joycon = false;
+ 
+     if (size < 64) {
+         // We don't know how to handle this report
+@@ -1504,85 +2295,12 @@ static void HIDAPI_DriverSwitch2_HandleStatePacket(SDL_HIDAPI_Device *device, SD
+             // FIXME: Need state handling implementation
+             break;
+         }
+-
+-        Uint32 sensor_timestamp = (Uint32) (data[0x2b] | (data[0x2c] << 8U) | (data[0x2d] << 16U) | (data[0x2e] << 24U));
+-        if (sensor_timestamp) {
+-            if (ctx->last_sensor_timestamp) {
+-                ctx->sensor_ticks += (Uint32)(sensor_timestamp - ctx->last_sensor_timestamp);
+-            } else {
+-                ctx->sensor_ticks = sensor_timestamp;
+-            }
+-            ctx->last_sensor_timestamp = sensor_timestamp;
+-        }
+-        if (sensor_timestamp && !ctx->sensors_ready) {
+-            ctx->sample_count++;
+-            if (ctx->sample_count >= 5 && !ctx->first_sensor_timestamp) {
+-                ctx->first_sensor_timestamp = sensor_timestamp;
+-                ctx->sample_count = 0;
+-            } else if (ctx->sample_count == 100) {
+-                // Calculate timestamp coefficient
+-                // Timestamp are normally microseconds but sometimes it's something else for no apparent reason
+-                Uint64 coeff = 1000 * (sensor_timestamp - ctx->first_sensor_timestamp) / (ctx->sample_count * 4);
+-                if ((coeff + 100000) / 200000 == 5) {
+-                    // Within 10% of 1000
+-                    ctx->sensor_ts_coeff = 10000;
+-                    ctx->gyro_coeff = 34.8f;
+-                    ctx->sensors_ready = true;
+-                } else if (coeff != 0) {
+-                    ctx->sensor_ts_coeff = 10000000000 / coeff;
+-                    ctx->gyro_coeff = 40.0f;
+-                    ctx->sensors_ready = true;
+-                } else {
+-                    // Didn't get a valid reading, try again
+-                    ctx->first_sensor_timestamp = 0;
+-                    ctx->sample_count = 0;
+-                }
+-
+-                if (ctx->sensors_ready && !ctx->sensors_enabled) {
+-                    Uint8 set_features[] = {
+-                            0x0c, 0x91, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x23, 0x00, 0x00, 0x00
+-                    };
+-                    unsigned char reply[12] = {0};
+-
+-                    SendBulkData(ctx, set_features, sizeof(set_features));
+-                    RecvBulkData(ctx, reply, sizeof(reply));
+-                }
+-            }
+-        }
+-        if (ctx->sensors_enabled && sensor_timestamp && ctx->sensors_ready) {
+-            sensor_timestamp_ns = sensor_timestamp * ctx->sensor_ts_coeff / 10;
+-            const float accel_scale = SDL_STANDARD_GRAVITY * 8.f / INT16_MAX;
+-
+-            accel_data[0] = (Sint16)(data[0x31] | (data[0x32] << 8)) * accel_scale;
+-            accel_data[1] = (Sint16)(data[0x35] | (data[0x36] << 8)) * accel_scale;
+-            accel_data[2] = (Sint16)(data[0x33] | (data[0x34] << 8)) * -accel_scale;
+-
+-            gyro_data[0] = (Sint16)(data[0x37] | (data[0x38] << 8)) * ctx->gyro_coeff / INT16_MAX - ctx->gyro_bias_x;
+-            gyro_data[1] = (Sint16)(data[0x3b] | (data[0x3c] << 8)) * ctx->gyro_coeff / INT16_MAX - ctx->gyro_bias_z;
+-            gyro_data[2] = (Sint16)(data[0x39] | (data[0x3a] << 8)) * -ctx->gyro_coeff / INT16_MAX + ctx->gyro_bias_y;
+-            sensor_data_ok = true;
+-        }
+     } else {
+-        int motion_start = 15;
+-        int sample;
+-        int delta;
+-        int quat_index;
+-        float quat_data[4];
+-        float diff_quat[4];
+-        float norm;
+-        Uint8 *motion_data;
+-        const float accel_scale = (float) (SDL_STANDARD_GRAVITY * 8. / INT32_MAX);
+-        const int quat_swiz[4][4] = {
+-            {1, 2, 3, 0},
+-            {2, 3, 0, 1},
+-            {3, 0, 1, 2},
+-            {0, 1, 2, 3},
+-        };
+-
+         switch (device->product_id) {
+         case USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER:
+             if (data[0] == SDL_GAMEPAD_SWITCH2_REPORT_GAMECUBE) {
+                 HandleGameCubeState(timestamp, joystick, ctx, data, size);
++                handled = true;
+             }
+             break;
+         case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
+@@ -1592,21 +2310,25 @@ static void HIDAPI_DriverSwitch2_HandleStatePacket(SDL_HIDAPI_Device *device, SD
+                 } else {
+                     HandleMiniControllerStateL(timestamp, joystick, ctx, data, size);
+                 }
++                handled = true;
++                is_joycon = true;
+             }
+             break;
+         case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
+             if (data[0] == SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_RIGHT) {
+-                motion_start = 16;
+                 if (device->parent || ctx->vertical_mode) {
+                     HandleCombinedControllerStateR(timestamp, joystick, ctx, data, size);
+                 } else {
+                     HandleMiniControllerStateR(timestamp, joystick, ctx, data, size);
+                 }
++                handled = true;
++                is_joycon = true;
+             }
+             break;
+         case USB_PRODUCT_NINTENDO_SWITCH2_PRO:
+             if (data[0] == SDL_GAMEPAD_SWITCH2_REPORT_PRO) {
+                 HandleSwitchProState(timestamp, joystick, ctx, data, size);
++                handled = true;
+             }
+             break;
+         default:
+@@ -1614,121 +2336,16 @@ static void HIDAPI_DriverSwitch2_HandleStatePacket(SDL_HIDAPI_Device *device, SD
+             break;
+         }
+ 
+-        if (ctx->sensors_enabled) {
+-            motion_data = &data[motion_start + 1];
+-            switch (data[motion_start]) {
+-            case 30:
+-                sample = motion_data[0] | ((motion_data[1] & 0xF) << 8);
+-                delta = (motion_data[1] >> 4) | (motion_data[2] << 4);
+-                if (sample < (ctx->sensor_ticks & 0xFFF)) {
+-                    ctx->sensor_ticks &= ~0xFFF;
+-                    ctx->sensor_ticks += sample + 0x1000;
+-                } else {
+-                    ctx->sensor_ticks &= ~0xFFF;
+-                    ctx->sensor_ticks |= sample;
+-                }
++        if (handled) {
++            int offset = data[0] == SDL_GAMEPAD_SWITCH2_REPORT_JOYCON_RIGHT ? SWITCH2_IMU_OFFSET_JCR : SWITCH2_IMU_OFFSET;
+ 
+-                accel_data[0] = (Sint32)(motion_data[0x10] | (motion_data[0x11] << 8) | (motion_data[0x12] << 16) | (motion_data[0x13] << 24)) * accel_scale;
+-                accel_data[1] = (Sint32)(motion_data[0x18] | (motion_data[0x19] << 8) | (motion_data[0x1a] << 16) | (motion_data[0x1b] << 24)) * accel_scale;
+-                accel_data[2] = (Sint32)(motion_data[0x14] | (motion_data[0x15] << 8) | (motion_data[0x16] << 16) | (motion_data[0x17] << 24)) * -accel_scale;
+-
+-                // In this report format we don't get gyroscope data directly, we get a packed
+-                // quaternion format that we need to process to recover angular velocity data
+-                quat_index = motion_data[4] & 3;
+-                quat_data[quat_swiz[quat_index][0]] = (float) 0x1FFFFFF;
+-                quat_data[quat_swiz[quat_index][1]] = (Sint32) ((motion_data[5] >> 1) | motion_data[6] << 7 | motion_data[7] << 15 | ((motion_data[8] & 0x3) << 23));
+-                quat_data[quat_swiz[quat_index][2]] = (Sint32) (motion_data[9] | motion_data[10] << 8 | motion_data[11] << 16 | ((motion_data[12] & 0x1) << 24));
+-                quat_data[quat_swiz[quat_index][3]] = (Sint32) ((motion_data[12] >> 7) | motion_data[13] << 1 | motion_data[14] << 9 | motion_data[15] << 17);
+-
+-                quat_data[0] = quat_data[0] / (float) 0x1FFFFFF * 2 - 1;
+-                quat_data[1] = quat_data[1] / (float) 0x1FFFFFF * 2 - 1;
+-                quat_data[2] = quat_data[2] / (float) 0x1FFFFFF * 2 - 1;
+-                quat_data[3] = quat_data[3] / (float) 0x1FFFFFF * 2 - 1;
+-
+-                if (quat_data[0] < 0) {
+-                    quat_data[0] = -quat_data[0];
+-                    quat_data[1] = -quat_data[1];
+-                    quat_data[2] = -quat_data[2];
+-                    quat_data[3] = -quat_data[3];
+-                }
+-
+-                norm = SDL_sqrtf(quat_data[0] * quat_data[0] + quat_data[1] * quat_data[1] + quat_data[2] * quat_data[2] + quat_data[3] * quat_data[3]);
+-                quat_data[0] /= norm;
+-                quat_data[1] /= norm;
+-                quat_data[2] /= norm;
+-                quat_data[3] /= norm;
+-
+-                // Calculate the rotation quaternion difference between the current and previous state
+-                diff_quat[0] = +quat_data[0] * ctx->last_quat[0] + quat_data[1] * ctx->last_quat[1] + quat_data[2] * ctx->last_quat[2] + quat_data[3] * ctx->last_quat[3];
+-                diff_quat[1] = +quat_data[1] * ctx->last_quat[0] - quat_data[0] * ctx->last_quat[1] - quat_data[2] * ctx->last_quat[3] + quat_data[3] * ctx->last_quat[2];
+-                diff_quat[2] = -quat_data[0] * ctx->last_quat[2] + quat_data[1] * ctx->last_quat[3] + quat_data[2] * ctx->last_quat[0] - quat_data[3] * ctx->last_quat[1];
+-                diff_quat[3] = -quat_data[0] * ctx->last_quat[3] - quat_data[1] * ctx->last_quat[2] + quat_data[2] * ctx->last_quat[1] + quat_data[3] * ctx->last_quat[0];
+-
+-                // Convert into Euler angles and divide by time to get angular velocity
+-                gyro_data[0] = SDL_atan2f(2 * (diff_quat[0] * diff_quat[3] + diff_quat[1] * diff_quat[2]), 1 - 2 * (diff_quat[2] * diff_quat[2] + diff_quat[3] * diff_quat[3]));
+-                gyro_data[1] = -SDL_atan2f(2 * (diff_quat[0] * diff_quat[1] + diff_quat[2] * diff_quat[3]), 1 - 2 * (diff_quat[1] * diff_quat[1] + diff_quat[2] * diff_quat[2]));
+-                gyro_data[2] = SDL_asinf(2 * (diff_quat[0] * diff_quat[2] - diff_quat[1] * diff_quat[3]));
+-                gyro_data[0] *= 800 / delta;
+-                gyro_data[1] *= 800 / delta;
+-                gyro_data[2] *= 800 / delta;
+-                memcpy(ctx->last_quat, quat_data, sizeof(ctx->last_quat));
+-                sensor_timestamp_ns = ctx->sensor_ticks * 1250000;
+-                sensor_data_ok = true;
+-                break;
+-            case 40:
+-                // TODO: This is only sent over Bluetooth, so we don't need it yet
+-                break;
+-            default:
+-                break;
++            CheckStatus(ctx, data[is_joycon ? SWITCH2_STATUS_OFFSET_JC : SWITCH2_STATUS_OFFSET]);
++            if (size > offset + SWITCH2_IMU_DATA_SIZE && data[offset]) {
++                HandleIMUData(ctx, joystick, timestamp, &data[offset + 1]);
+             }
+         }
+     }
+ 
+-    if (sensor_data_ok) {
+-        switch (ctx->device->product_id) {
+-        case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT:
+-            if (ctx->device->parent) {
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO_L, sensor_timestamp_ns, gyro_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL_L, sensor_timestamp_ns, accel_data, 3);
+-            } else {
+-                float tmp = -accel_data[0];
+-                accel_data[0] = accel_data[2];
+-                accel_data[2] = tmp;
+-
+-                tmp = -gyro_data[0];
+-                gyro_data[0] = gyro_data[2];
+-                gyro_data[2] = tmp;
+-
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
+-            }
+-            break;
+-        case USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT:
+-            if (ctx->device->parent) {
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO_R, sensor_timestamp_ns, gyro_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL_R, sensor_timestamp_ns, accel_data, 3);
+-            } else {
+-                float tmp = accel_data[0];
+-                accel_data[0] = -accel_data[2];
+-                accel_data[2] = tmp;
+-
+-                tmp = gyro_data[0];
+-                gyro_data[0] = -gyro_data[2];
+-                gyro_data[2] = tmp;
+-
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
+-                SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
+-            }
+-            break;
+-        default:
+-            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, sensor_timestamp_ns, gyro_data, 3);
+-            SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_ACCEL, sensor_timestamp_ns, accel_data, 3);
+-            break;
+-        }
+-    }
+-
+     SDL_memcpy(ctx->last_state, data, SDL_min(size, sizeof(ctx->last_state)));
+ }
+ 
