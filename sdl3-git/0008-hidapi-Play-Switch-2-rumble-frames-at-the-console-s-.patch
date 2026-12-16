@@ -1,4 +1,4 @@
-From 43597f173aed25b210b6f782199911ec09530e09 Mon Sep 17 00:00:00 2001
+From 699f8f69e8eef8ff1bb540eea6419b0f9bf8dd97 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:11:27 -0500
 Subject: [PATCH 08/10] hidapi: Play Switch 2 rumble frames at the console's

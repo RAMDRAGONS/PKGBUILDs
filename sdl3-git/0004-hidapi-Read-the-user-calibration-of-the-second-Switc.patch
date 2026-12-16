@@ -1,4 +1,4 @@
-From 9cbbd68735f41d1dcffbe0c8ee61e567fb031c1b Mon Sep 17 00:00:00 2001
+From 7703aec8868424a2223d23409b11190f33dbb260 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:49:54 -0500
 Subject: [PATCH 04/10] hidapi: Read the user calibration of the second Switch

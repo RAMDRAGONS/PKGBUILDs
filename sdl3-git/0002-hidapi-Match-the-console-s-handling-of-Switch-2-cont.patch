@@ -1,4 +1,4 @@
-From 5102155e7825a710698af36a15890cc418a07da5 Mon Sep 17 00:00:00 2001
+From 4a3e1af9be2a6939d9eafad2d7ea711e1c664721 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 11:10:41 -0500
 Subject: [PATCH 02/10] hidapi: Match the console's handling of Switch 2
