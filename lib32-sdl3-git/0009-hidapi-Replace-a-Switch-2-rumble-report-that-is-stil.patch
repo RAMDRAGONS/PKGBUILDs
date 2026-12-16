@@ -1,0 +1,36 @@
+From 2f582be8d011e0cd5619ba5c8ebd82caafe44fc8 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:45:50 -0500
+Subject: [PATCH 09/10] hidapi: Replace a Switch 2 rumble report that is still
+ waiting to be sent
+
+A link slower than the frame rate now drops frames instead of queueing them, so vibration stays in time with the game.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index e15deb91f..87e622ae6 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -2280,6 +2280,20 @@ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+         ctx->rumble_timestamp += interval;
+     }
+ 
++    Uint8 *pending_data;
++    int *pending_size;
++    int maximum_size;
++    if (SDL_HIDAPI_GetPendingRumbleLocked(ctx->device, &pending_data, &pending_size, &maximum_size) &&
++        *pending_size == sizeof(rumble_data)) {
++        // A link slower than the frame rate drops frames instead of falling behind, keeping the sequence the controller expects
++        rumble_data[0x01] = pending_data[0x01];
++        rumble_data[0x11] = pending_data[0x11];
++        ctx->rumble_seq--;
++        SDL_memcpy(pending_data, rumble_data, sizeof(rumble_data));
++        SDL_HIDAPI_UnlockRumble();
++        return true;
++    }
++
+     if (SDL_HIDAPI_SendRumbleAndUnlock(ctx->device, rumble_data, sizeof(rumble_data)) != sizeof(rumble_data)) {
+         return SDL_SetError("Couldn't send rumble packet");
+     }

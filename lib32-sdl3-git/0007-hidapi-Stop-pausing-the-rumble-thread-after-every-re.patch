@@ -1,0 +1,25 @@
+From ef6a83a03d5b75b8dcfb44e06c919f1af2a00140 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:45:50 -0500
+Subject: [PATCH 07/10] hidapi: Stop pausing the rumble thread after every
+ report
+
+The pause kept rumble from holding the device lock that reads needed, which writes no longer take. It limited rumble to about 90 reports a second, so Switch 2 controllers, which get 200, fell further behind the longer they vibrated.
+---
+ src/joystick/hidapi/SDL_hidapi_rumble.c | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_rumble.c b/src/joystick/hidapi/SDL_hidapi_rumble.c
+index 7747b9dd4..1ea7a836b 100644
+--- a/src/joystick/hidapi/SDL_hidapi_rumble.c
++++ b/src/joystick/hidapi/SDL_hidapi_rumble.c
+@@ -88,9 +88,6 @@ static int SDLCALL SDL_HIDAPI_RumbleThread(void *data)
+             }
+             (void)SDL_AtomicDecRef(&request->device->rumble_pending);
+             SDL_free(request);
+-
+-            // Make sure we're not starving report reads when there's lots of rumble
+-            SDL_Delay(10);
+         }
+     }
+     return 0;

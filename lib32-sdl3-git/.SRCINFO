@@ -1,7 +1,7 @@
 pkgbase = lib32-sdl3-git
 	pkgdesc = Simple Directmedia Layer (Version 3)
-	pkgver = 3.4.0.r258.g6f754e5c03
-	pkgrel = 1
+	pkgver = 3.4.0.r2151.g26e7e7a63b
+	pkgrel = 2
 	url = https://www.libsdl.org
 	arch = x86_64
 	arch = i686
@@ -40,6 +40,12 @@ pkgbase = lib32-sdl3-git
 	provides = lib32-sdl3=3.4.0
 	conflicts = lib32-sdl3
 	source = git+https://github.com/libsdl-org/SDL.git
+	source = 0001-gamepad-Map-the-Switch-2-controllers-by-position-for.patch
+	source = 0002-hidapi-Match-the-console-s-handling-of-Switch-2-cont.patch
+	source = 0003-hidapi-Match-the-console-s-handling-of-Switch-contro.patch
 	sha512sums = SKIP
+	sha512sums = 00713c27b919906655dff933ad3ad1163a8e9721dceef74893b3c4beb20f4621afe03bc1183489dc10c4588fd4243bcb2d56bd87a6f76c479957709920c14c5f
+	sha512sums = 0e821409d0e75fd671a1b1563806fb136ab11e8558c4c7dcf6ba761cf9d7e15e00ed477fda8512e40c0fb088043a1ed114f778716750f3ff784e0987daae2116
+	sha512sums = c2ff03dbb2d3db6e91cc674715842d7c5700f3e9d6f5311d163232fe51e29a9aa3cf6048d2d22d723c93a722c59979804800b8b5bda228f6e80095e42e40a45a
 
 pkgname = lib32-sdl3-git

@@ -1,0 +1,99 @@
+From 43597f173aed25b210b6f782199911ec09530e09 Mon Sep 17 00:00:00 2001
+From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:11:27 -0500
+Subject: [PATCH 08/10] hidapi: Play Switch 2 rumble frames at the console's
+ rate
+
+Consoles leave every fifth 4 ms rumble report without a frame, so the 5 ms frames play at 200 Hz instead of piling up, and send two silent frames before they stop.
+---
+ src/joystick/hidapi/SDL_hidapi_switch2.c | 43 +++++++++++++++++++-----
+ 1 file changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 97e1b990a..e15deb91f 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -34,8 +34,12 @@
+ 
+ #ifdef SDL_JOYSTICK_HIDAPI_SWITCH2
+ 
+-// Consoles send a rumble frame this often while any actuator is moving
++// Consoles send rumble reports this often while any actuator is moving, but
++// leave every fifth one without a frame, which plays the 5 ms frames at 200 Hz
+ #define RUMBLE_INTERVAL 4
++#define RUMBLE_FRAME_TICKS 5
++// Consoles keep sending silent frames for this many reports before stopping
++#define RUMBLE_SILENT_REPORTS 2
+ 
+ #define SWITCH2_CMD_FLASH       0x02
+ #define SWITCH2_CMD_INIT        0x03
+@@ -320,6 +324,8 @@ typedef struct
+ 
+     Uint64 rumble_timestamp;
+     Uint32 rumble_seq;
++    Uint32 rumble_tick;
++    Uint8 rumble_silent_reports;
+     bool rumble_updated;
+     bool rumble_active;
+     Uint8 rumble_params[8];
+@@ -2196,6 +2202,19 @@ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+         return true;
+     }
+ 
++    if (ctx->device->parent) {
++        // FIXME: This shouldn't be necessary, but the rumble thread appears to back up if we don't do this
++        interval *= 2;
++    }
++
++    if (ctx->rumble_tick++ % RUMBLE_FRAME_TICKS == RUMBLE_FRAME_TICKS - 1) {
++        if (!ctx->rumble_timestamp) {
++            ctx->rumble_timestamp = timestamp;
++        }
++        ctx->rumble_timestamp += interval;
++        return true;
++    }
++
+     if (!SDL_HIDAPI_LockRumble()) {
+         return false;
+     }
+@@ -2225,26 +2244,32 @@ static bool UpdateRumble(SDL_DriverSwitch2_Context *ctx)
+         rumble_data[0x00] = 0x2;
+         NextHDRumbleFrame(&ctx->hd_rumble[0], &switch2_procon_rumble_limits, &frame);
+         EncodeHDRumble(&frame, &rumble_data[0x02]);
+-        active = frame.hi_amp || frame.lo_amp;
++        active = ctx->hd_rumble[0].weak || ctx->hd_rumble[0].strong;
+ 
+         rumble_data[0x11] = 0x50 | (ctx->rumble_seq & 0xf);
+         NextHDRumbleFrame(&ctx->hd_rumble[1], &switch2_procon_rumble_limits, &frame);
+         EncodeHDRumble(&frame, &rumble_data[0x12]);
+-        active |= frame.hi_amp || frame.lo_amp;
++        active |= ctx->hd_rumble[1].weak || ctx->hd_rumble[1].strong;
+         break;
+     default:
+-        if (ctx->device->parent) {
+-            // FIXME: This shouldn't be necessary, but the rumble thread appears to back up if we don't do this
+-            interval *= 2;
+-        }
+         rumble_data[0x00] = 0x1;
+         NextHDRumbleFrame(&ctx->hd_rumble[0], &switch2_joycon_rumble_limits, &frame);
+         EncodeHDRumble(&frame, &rumble_data[0x02]);
+-        active = frame.hi_amp || frame.lo_amp;
++        active = ctx->hd_rumble[0].weak || ctx->hd_rumble[0].strong;
+         break;
+     }
+-    ctx->rumble_seq++;
+     ctx->rumble_updated = false;
++    if (active) {
++        ctx->rumble_silent_reports = 0;
++    } else if (ctx->rumble_silent_reports >= RUMBLE_SILENT_REPORTS) {
++        ctx->rumble_active = false;
++        ctx->rumble_timestamp = 0;
++        SDL_HIDAPI_UnlockRumble();
++        return true;
++    } else {
++        active = ++ctx->rumble_silent_reports < RUMBLE_SILENT_REPORTS;
++    }
++    ctx->rumble_seq++;
+     ctx->rumble_active = active;
+     if (!active) {
+         ctx->rumble_timestamp = 0;
