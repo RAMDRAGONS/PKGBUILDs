@@ -1,6 +1,6 @@
 pkgbase = duckstation-git
 	pkgdesc = Fast PlayStation 1 emulator for PC and Android (Git version)
-	pkgver = 0.1.r13745.4e65f1d5d
+	pkgver = 0.1.r13778.30b867eaa
 	pkgrel = 1
 	url = https://github.com/stenzek/duckstation
 	arch = x86_64
@@ -61,7 +61,7 @@ pkgbase = duckstation-git
 	b2sums = f2656b0d9a3865faf957e8600a7617516d9139d15c6d7581c06b4829b4c9338ec5f747e4ccfcc49b6b9f5a96f0476121eda99457469c8e1cfecd8ecc3b1697ed
 	b2sums = c1af0a12c12ad0d022ee99b5ac05b5a0d84f3fc9936a747b509fd62680184f63147d6980f36b8c102fba9d70ac44cdcd641fa495faea4a62c524e66534cb569f
 	b2sums = 5b56f4a4fc27fc62fbaf39fef484c283c4a607419f3b0787d636ab42d4fa93f6ec3be0c16bb4194c4625506c59602bb0769768505dcc732bcc0677c77f7f667a
-	b2sums = d80e79ea26e7934bd6d5afae16de374cb2fdf932ecd7b3ec850aad380342e8ef9b11bbfd76ea3345d3641eed98d9fd826865f64f5f0766655fe6254babb6a86f
+	b2sums = 0c05f3420d14d21c328ecc1f546204ce68a0802540ea5a41444184cc331d0ae1eaa44c567b6752d4f7e7e26dc009ac786e1332926fd6b4686d28189c63c51cee
 	b2sums = 4df60f5e43cac651457fb866212baab36a3de3c82d9eb5ff28566c4973fd0cfcf3b3f7d779057d741396483690a0dd06a892c1e6f1225ebd609dd38bbd3d6f24
 
 pkgname = duckstation-git

@@ -254,3 +254,35 @@ index e695a7908..12b5281ca 100644
      {
        ERROR_LOG("Failed to load {}: {}", libname, lerror.GetDescription());
        Error::SetStringFmt(error, "Failed to load {}: {}", libname, lerror.GetDescription());
+diff --git i/src/util/sdl_input_source.cpp w/src/util/sdl_input_source.cpp
+index aee20d87a..cce899416 100644
+--- i/src/util/sdl_input_source.cpp
++++ w/src/util/sdl_input_source.cpp
+@@ -175,8 +175,15 @@ static constexpr const std::array s_sdl_gamepad_type_names = {
+   "SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR",
+   "SDL_GAMEPAD_TYPE_GAMECUBE",
+   "SDL_GAMEPAD_TYPE_STEAM",
++#if SDL_VERSION_ATLEAST(3, 5, 0)
++  "SDL_GAMEPAD_TYPE_NES",
++  "SDL_GAMEPAD_TYPE_SNES",
++  "SDL_GAMEPAD_TYPE_N64",
++  "SDL_GAMEPAD_TYPE_WII",
++  "SDL_GAMEPAD_TYPE_SEGA_GENESIS",
++#endif
+ };
+-static_assert(s_sdl_gamepad_type_names.size() == SDL_GAMEPAD_TYPE_COUNT);
++static_assert(s_sdl_gamepad_type_names.size() <= SDL_GAMEPAD_TYPE_COUNT);
+ 
+ #ifdef _WIN32
+ static constexpr bool SDL_DEFAULT_XBOX_HIDAPI = false;
+@@ -1255,7 +1262,9 @@ bool SDLInputSource::OpenDevice(int index, bool is_gamecontroller)
+   const u32 num_hats = static_cast<u32>(std::max(g_dyn_sdl.SDL_GetNumJoystickHats(joystick), 0));
+ 
+   VERBOSE_LOG("Controller {} is a {} with {} axes, {} buttons and {} hats", player_id,
+-              s_sdl_gamepad_type_names[cd.gamepad_type], num_axes, num_buttons, num_hats);
++              (cd.gamepad_type < s_sdl_gamepad_type_names.size()) ? s_sdl_gamepad_type_names[cd.gamepad_type] :
++                                                                    "SDL_GAMEPAD_TYPE_UNKNOWN",
++              num_axes, num_buttons, num_hats);
+ 
+   cd.last_hat_state.resize(static_cast<size_t>(num_hats), u8(0));
+ 
