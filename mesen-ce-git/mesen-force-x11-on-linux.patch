@@ -1,27 +1,17 @@
 diff --git i/UI/Program.cs w/UI/Program.cs
-index 50337787..f73eb2d5 100644
+index 9dcf751c..913a8834 100644
 --- i/UI/Program.cs
 +++ w/UI/Program.cs
-@@ -37,9 +37,18 @@ namespace Mesen
+@@ -61,6 +61,8 @@ namespace Mesen
+ 			if(OperatingSystem.IsLinux()) {
+ 				//Must be done before anything else to ensure the env variable is set before being read by libglvnd
+ 				DisableGlvndPatching();
++				LinuxSetEnv("SDL_VIDEODRIVER", "x11", 1);
++				LinuxSetEnv("SDL_VIDEO_DRIVER", "x11", 1);
  			}
- 		}
  
-+		[DllImport("libc", EntryPoint = "setenv")]
-+		private static extern int setenv(string name, string value, int overwrite);
-+
- 		[STAThread]
- 		public static int Main(string[] args)
- 		{
-+			if (OperatingSystem.IsLinux())
-+			{
-+				setenv("SDL_VIDEODRIVER", "x11", 1);
-+				setenv("SDL_VIDEO_DRIVER", "x11", 1);
-+			}
-+
  			if(!System.Diagnostics.Debugger.IsAttached) {
- 				NativeLibrary.SetDllImportResolver(Assembly.GetExecutingAssembly(), DllImportResolver);
- 				NativeLibrary.SetDllImportResolver(typeof(SkiaSharp.SKGraphics).Assembly, DllImportResolver);
-@@ -120,13 +120,25 @@
+@@ -135,8 +137,16 @@ namespace Mesen
  
  		// Avalonia configuration, don't remove; also used by visual designer.
  		public static AppBuilder BuildAvaloniaApp()
@@ -30,12 +20,9 @@ index 50337787..f73eb2d5 100644
 +		{
 +			var builder = AppBuilder.Configure<App>();
 +
-+			if (OperatingSystem.IsLinux())
-+			{
++			if(OperatingSystem.IsLinux()) {
 +				builder.UseX11().UseSkia().UseHarfBuzz();
-+			}
-+			else
-+			{
++			} else {
 +				builder.UsePlatformDetect();
 +			}
 +
@@ -43,10 +30,10 @@ index 50337787..f73eb2d5 100644
  					.With(new Win32PlatformOptions { })
  					.With(new X11PlatformOptions {
  						EnableInputFocusProxy = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") == "gamescope",
- 					})
+@@ -144,5 +154,6 @@ namespace Mesen
  					.With(new AvaloniaNativePlatformOptions { RenderingMode = new AvaloniaNativeRenderingMode[] { AvaloniaNativeRenderingMode.OpenGl, AvaloniaNativeRenderingMode.Software } })
+ 					.With(FontHelper.GetFontManagerOptions())
  					.LogToTrace();
 +		}
  	}
  }
- 

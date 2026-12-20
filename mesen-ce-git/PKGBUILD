@@ -4,14 +4,14 @@
 # Contributor: kleines Filmröllchen <kleines@filmroellchen.eu>
 
 pkgname=mesen-ce-git
-pkgver=r3742.40335ce
+pkgver=r3820.10b3b58
 pkgrel=1
 pkgdesc="Multi-system emulator (NES, SNES, GB, GBA, PCE, SMS/GG, WS)"
 arch=('x86_64')
 url="https://github.com/nesdev-org/MesenCE"
 license=('GPL-3.0-only')
 depends=(libevdev sdl2)
-makedepends=(dotnet-sdk-8.0 git zip clang coreutils)
+makedepends=(dotnet-sdk-10.0 git zip clang coreutils)
 provides=("${pkgname%-git}")
 conflicts=("${pkgname%-git}")
 options=(!strip !debug) # Reportedly, these break with C#..?
@@ -20,7 +20,7 @@ source=(${pkgname%-git}::'git+https://github.com/nesdev-org/MesenCE.git'
   mesen-force-x11-on-linux.patch)
 sha256sums=('SKIP'
             '73910f266b02d209106e366e79bb5ef7511fd2ad2db0febaceebf805f82580fc'
-            'a2f1571e6edcece67820560eedfe9476282bcf61f09854d6c5db6ede41aa06f8')
+            'eb0ef87aa8a421c383858fddec546675eeea68f7df5b78e37359e87494a78199')
 
 pkgver() {
 	cd "$srcdir/${pkgname%-git}"
