@@ -1,0 +1,12 @@
+diff --git a/src/core/memory.h b/src/core/memory.h
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -735,7 +735,7 @@ private:
+         PAddr region_start{};
+         PAddr region_end{};
+ 
+-        PhysMemRegionInfo() = default;
++        constexpr PhysMemRegionInfo() noexcept = default;
+ 
+         PhysMemRegionInfo(const std::shared_ptr<BackingMem>* mem, PAddr reg_start, size_t reg_size)
+             : backing_mem(mem), region_start{reg_start},
