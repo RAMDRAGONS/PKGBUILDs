@@ -2,7 +2,7 @@ diff --git i/MarathonRecomp/gpu/video.h w/MarathonRecomp/gpu/video.h
 index 08836adf..26f9eb61 100644
 --- i/MarathonRecomp/gpu/video.h
 +++ w/MarathonRecomp/gpu/video.h
-@@ -218,6 +218,13 @@ struct GuestBaseTexture : GuestResource
+@@ -184,6 +184,13 @@ struct GuestBaseTexture : GuestResource
      RenderFormat format = RenderFormat::UNKNOWN;
      uint32_t descriptorIndex = 0;
      RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;

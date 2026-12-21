@@ -2,7 +2,7 @@ diff --git i/MarathonRecomp/stdafx.h w/MarathonRecomp/stdafx.h
 index cd57dd5b..8f57a6c6 100644
 --- i/MarathonRecomp/stdafx.h
 +++ w/MarathonRecomp/stdafx.h
-@@ -45,7 +45,7 @@ using Microsoft::WRL::ComPtr;
+@@ -46,7 +46,7 @@ using Microsoft::WRL::ComPtr;
  #include <cstddef>
  #include <smolv.h>
  #include <set>
@@ -45,4 +45,4 @@ index 4f468ec..2c83d8b 100644
 +#include <fmt/format.h>
  #include "shader.h"
  #include "shader_code.h"
- 
+ #include "shader_common.h"
