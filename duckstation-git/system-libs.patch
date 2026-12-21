@@ -1,5 +1,5 @@
 diff --git i/CMakeModules/DuckStationDependencies.cmake w/CMakeModules/DuckStationDependencies.cmake
-index 460fb3ab9..60499848e 100644
+index 460fb3ab9..1af6ed452 100644
 --- i/CMakeModules/DuckStationDependencies.cmake
 +++ w/CMakeModules/DuckStationDependencies.cmake
 @@ -2,31 +2,9 @@
@@ -36,7 +36,7 @@ index 460fb3ab9..60499848e 100644
  
  # Enable threads everywhere.
  set(THREADS_PREFER_PTHREAD_FLAG ON)
-@@ -38,67 +16,94 @@ if(NOT APPLE)
+@@ -38,67 +16,92 @@ if(NOT APPLE)
    find_package(Libbacktrace REQUIRED)
  endif()
  
@@ -69,9 +69,7 @@ index 460fb3ab9..60499848e 100644
 +
 +# SoundTouch
 +import_static_dep(SoundTouch SoundTouch::SoundTouch libsoundtouch-static.a)
-+import_static_dep(SoundTouchDLL SoundTouch::SoundTouchDLL libsoundtouch.a)
-+# Ensure the wrapper links to the core library
-+target_link_libraries(SoundTouch::SoundTouchDLL INTERFACE SoundTouch::SoundTouch)
++import_shared_dep(SoundTouchDLL SoundTouch::SoundTouchDLL libsoundtouch.so)
 +
 +# cpuinfo
 +import_static_dep(cpuinfo cpuinfo::cpuinfo libcpuinfo.a)
@@ -181,7 +179,7 @@ index 460fb3ab9..60499848e 100644
  # Libraries that are pulled in from host.
  find_package(CURL REQUIRED)
  if(LINUX)
-@@ -114,7 +119,7 @@ if(LINUX)
+@@ -114,7 +117,7 @@ if(LINUX)
    find_package(Wayland REQUIRED Egl)
  endif()
  
@@ -232,10 +230,10 @@ index 8e00c16b4..1638fcfb8 100644
    {
      const char* err = dlerror();
 diff --git i/src/util/dyn_libs.cpp w/src/util/dyn_libs.cpp
-index e695a7908..12b5281ca 100644
+index 01cbe7914..dd97e1502 100644
 --- i/src/util/dyn_libs.cpp
 +++ w/src/util/dyn_libs.cpp
-@@ -114,8 +114,16 @@ static bool LoadDynLib(const char* libname, int major_version, DynamicLibrary& d
+@@ -121,8 +121,16 @@ static bool LoadDynLib(const char* libname, int major_version, DynamicLibrary& d
  
      Error lerror;
      DynamicLibrary lib;
@@ -255,7 +253,7 @@ index e695a7908..12b5281ca 100644
        ERROR_LOG("Failed to load {}: {}", libname, lerror.GetDescription());
        Error::SetStringFmt(error, "Failed to load {}: {}", libname, lerror.GetDescription());
 diff --git i/src/util/sdl_input_source.cpp w/src/util/sdl_input_source.cpp
-index aee20d87a..cce899416 100644
+index a53cfb20f..ee4ffcf92 100644
 --- i/src/util/sdl_input_source.cpp
 +++ w/src/util/sdl_input_source.cpp
 @@ -175,8 +175,15 @@ static constexpr const std::array s_sdl_gamepad_type_names = {
@@ -275,7 +273,7 @@ index aee20d87a..cce899416 100644
  
  #ifdef _WIN32
  static constexpr bool SDL_DEFAULT_XBOX_HIDAPI = false;
-@@ -1255,7 +1262,9 @@ bool SDLInputSource::OpenDevice(int index, bool is_gamecontroller)
+@@ -1257,7 +1264,9 @@ bool SDLInputSource::OpenDevice(int index, bool is_gamecontroller)
    const u32 num_hats = static_cast<u32>(std::max(g_dyn_sdl.SDL_GetNumJoystickHats(joystick), 0));
  
    VERBOSE_LOG("Controller {} is a {} with {} axes, {} buttons and {} hats", player_id,
