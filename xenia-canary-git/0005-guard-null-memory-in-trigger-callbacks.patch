@@ -1,0 +1,14 @@
+diff --git a/src/xenia/memory.cc b/src/xenia/memory.cc
+index f5c03955a..5c8d10e07 100644
+--- a/src/xenia/memory.cc
++++ b/src/xenia/memory.cc
+@@ -2526,6 +2526,9 @@ bool PhysicalHeap::TriggerCallbacks(
+     global_unique_lock_type global_lock_locked_once, uint32_t virtual_address,
+     uint32_t length, bool is_write, bool unwatch_exact_range, bool unprotect,
+     bool invalidate_unwatched) {
++  if (!memory_) {
++    return false;
++  }
+   if (virtual_address < heap_base_) {
+     if (heap_base_ - virtual_address >= length) {
+       return false;

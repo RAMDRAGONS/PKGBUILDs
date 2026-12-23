@@ -48,6 +48,7 @@ pkgbase = xenia-canary-git
 	source = 0001-Use-system-dependencies.patch
 	source = 0003-support-none-build-type.patch
 	source = 0004-guard-vulkan-portability-subset.patch
+	source = 0005-guard-null-memory-in-trigger-callbacks.patch
 	sha256sums = SKIP
 	sha256sums = SKIP
 	sha256sums = SKIP
@@ -63,5 +64,6 @@ pkgbase = xenia-canary-git
 	sha256sums = 5151b8e7ed2c56c0b96a746d8910d383f2e729f459f19c4638bd03c9699b2758
 	sha256sums = 137f2f48bbb25a6ac298481741f37a14d02723abae62cf0a1ca00bf6e431832e
 	sha256sums = c986dd28d97cbfe817eb28b3c8e3e820f67fab85a880a4cdf9498f7705ffbd55
+	sha256sums = 1425a89499fd70d7415778a3c114b2d6123a876d266ad79987896248258ec3eb
 
 pkgname = xenia-canary-git
