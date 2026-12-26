@@ -1,7 +1,7 @@
 # Maintainer: Alexandre Bouvier <contact@amb.tf>
 _pkgname=shadps4-qtlauncher
 pkgname=$_pkgname-git
-pkgver=r334.ed013e9
+pkgver=r443.3bf20a1
 pkgrel=1
 pkgdesc="Sony PlayStation 4 emulator (Qt GUI)"
 arch=('aarch64' 'x86_64')
@@ -53,6 +53,8 @@ prepare() {
 	git -c protocol.file.allow=always submodule update
 	# remove hardcoded flag
 	sed -i '/-march=/d' CMakeLists.txt
+	# fix spdlog build against fmt >= 12.2 where fstring lost implicit string_view conversion
+	sed -i 's/fmt::vformat_to(std::back_inserter(buf), format_string,/fmt::vformat_to(std::back_inserter(buf), format_string.get(),/' externals/spdlog/include/spdlog/logger.h
 }
 
 build() {
