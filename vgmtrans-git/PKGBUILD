@@ -4,7 +4,7 @@
 
 _pkgname=vgmtrans
 pkgname=${_pkgname}-git
-pkgver=r1644.58939d8
+pkgver=r1669.8978a60
 pkgrel=1
 pkgdesc="Converter for sequenced videogame music"
 arch=("x86_64")
@@ -28,6 +28,10 @@ prepare() {
 	sed -i 's/if(NOT TARGET QWindowKit::Widgets)/find_package(QWindowKit REQUIRED)\nif(NOT TARGET QWindowKit::Widgets)/' src/ui/qt/CMakeLists.txt
 	sed -i '/if(USE_SYSTEM_LIBCHDR)/,/else()/ s/find_package(libchdr REQUIRED)/find_package(PkgConfig REQUIRED)\n  pkg_check_modules(libchdr REQUIRED IMPORTED_TARGET libchdr)\n  add_library(chdr-static ALIAS PkgConfig::libchdr)/' src/main/CMakeLists.txt
 	sed -i '/if(USE_SYSTEM_MINIZIP)/,/else()/ s#find_package(minizip REQUIRED)#find_package(PkgConfig REQUIRED)\n  pkg_check_modules(minizip REQUIRED IMPORTED_TARGET minizip)\n  target_include_directories(PkgConfig::minizip INTERFACE /usr/include/minizip)\n  add_library(minizip ALIAS PkgConfig::minizip)#' src/main/CMakeLists.txt
+
+	# Fix spdlog::details::to_string_view incompatibility with newer fmt::format_string
+	sed -i -e 's/logger_->log(spdlog::source_loc{file, line, ""}, lvl, fmt, std::forward<Args>(args)...);/auto msg = fmt::format(fmt, std::forward<Args>(args)...);\n      logger_->log(spdlog::source_loc{file, line, ""}, lvl, spdlog::string_view_t{msg.data(), msg.size()});/' \
+	       -e 's/logger_->log(spdlog::source_loc{file, line, ""}, lvl, "{}", fmt_string);/logger_->log(spdlog::source_loc{file, line, ""}, lvl, spdlog::string_view_t{fmt_string.data(), fmt_string.size()});/' src/main/LogManager.h
 
 	mkdir build || true
 }
