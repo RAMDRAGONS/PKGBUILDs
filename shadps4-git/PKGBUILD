@@ -2,7 +2,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 _pkgname=shadps4
 pkgname=$_pkgname-git
-pkgver=0.21.0.r95.g0256d9e
+pkgver=0.22.0.r4.ge1fd963
 pkgrel=1
 pkgdesc="Sony PlayStation 4 emulator (CLI)"
 arch=('aarch64' 'x86_64')
@@ -116,8 +116,10 @@ prepare() {
 	sed -i '/# zstd (dependency of ZArchive)/i find_library(ZSTD_LIB zstd REQUIRED)\nadd_library(libzstd_static UNKNOWN IMPORTED)\nset_target_properties(libzstd_static PROPERTIES IMPORTED_LOCATION "${ZSTD_LIB}")' externals/CMakeLists.txt
 	# use bundled zarchive (system zarchive lacks OpenFromStream required by shadPS4)
 	sed -i '/find_package(ZArchive/d' CMakeLists.txt
-	# fix fmt 12 compatibility
+	# fix fmt 12+ compatibility
 	sed -i 's|<fmt/core\.h>|<fmt/format.h>|' src/core/loader/elf.cpp
+	sed -i 's|format, fmt::make_format_args|format.get(), fmt::make_format_args|' src/common/logging/log.h src/common/assert.h
+	sed -i 's|format_string, fmt::make_format_args|format_string.get(), fmt::make_format_args|' externals/spdlog/include/spdlog/logger.h
 	# fix missing cstring in types.h for clang/gcc 15+
 	sed -i '/#include <cstdint>/a #include <cstring>' src/common/types.h
 	# fix httplib ambiguous Get overload
