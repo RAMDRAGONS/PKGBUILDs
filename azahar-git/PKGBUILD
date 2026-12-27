@@ -2,7 +2,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 _pkgbase=azahar
 pkgname=("$_pkgbase-git")
-pkgver=2128.0.alpha1.r19.g47578f8
+pkgver=2128.0.alpha1.r21.g303e667
 pkgrel=1
 pkgdesc="Nintendo 3DS emulator based on Citra"
 arch=('x86_64')
@@ -67,6 +67,7 @@ source=(
 	"ffmpeg.patch"
 	"vulkan-portability-subset.patch"
 	"memory-atomic-default-ctor.patch"
+	"fmt-fstring-string-view.patch"
 )
 b2sums=(
 	'SKIP'
@@ -86,6 +87,7 @@ b2sums=(
 	'3f0a5ae5bddd6be6f05f7f9c1998989efc7238d2426aefe9fbadd6b9584ba95ff2fcd49099dc505512280ede4b4e163a135b04c75c47687850e3c92df4904592'
 	'9ebd02c4b206df48b7141a92073242d0f922cb7af1b9da83f597c28d2972d90038afbf6a8961fa74bbdda9b09f1d73b033309fa96d822e1c8867d4235b0377c8'
 	'bdc8c44783926ac29edab65f7dcd7103a46d586ed9b8261084f388c2d20a31c4be5accd3ded5d9edeec4ca612732487d3f05c1460bb2201c5a92fa563a66da07'
+	'2b40615b7bfe882aa8d1f7563d24cc26c3f5dafa2bfb2b8bd3a819e1daeaba72ad5db630c7585b4cc3f0f78d939b57d08198c4689f149c38e4808daa65a414fc'
 )
 
 pkgver() {
@@ -127,6 +129,8 @@ prepare() {
 	patch -Np1 -i "$srcdir/vulkan-portability-subset.patch"
 	# fix std::atomic<PhysMemRegionInfo> default ctor constraint with libstdc++ 16 + clang
 	patch -Np1 -i "$srcdir/memory-atomic-default-ctor.patch"
+	# fix fmt::format_string -> fmt::string_view conversion with newer fmt
+	patch -Np1 -i "$srcdir/fmt-fstring-string-view.patch"
 }
 
 build() {
