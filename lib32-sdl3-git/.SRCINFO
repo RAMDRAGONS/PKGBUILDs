@@ -1,7 +1,7 @@
 pkgbase = lib32-sdl3-git
 	pkgdesc = Simple Directmedia Layer (Version 3)
-	pkgver = 3.4.0.r2151.g26e7e7a63b
-	pkgrel = 2
+	pkgver = 3.5.2.r3.gc33a56404d
+	pkgrel = 1
 	url = https://www.libsdl.org
 	arch = x86_64
 	arch = i686
@@ -37,15 +37,29 @@ pkgbase = lib32-sdl3-git
 	depends = lib32-wayland
 	depends = lib32-libdrm
 	optdepends = lib32-vulkan-driver: Vulkan Driver
-	provides = lib32-sdl3=3.4.0
+	provides = lib32-sdl3=3.5.2
 	conflicts = lib32-sdl3
 	source = git+https://github.com/libsdl-org/SDL.git
 	source = 0001-gamepad-Map-the-Switch-2-controllers-by-position-for.patch
 	source = 0002-hidapi-Match-the-console-s-handling-of-Switch-2-cont.patch
 	source = 0003-hidapi-Match-the-console-s-handling-of-Switch-contro.patch
+	source = 0004-hidapi-Read-the-user-calibration-of-the-second-Switc.patch
+	source = 0005-hidapi-Check-a-Joy-Con-2-s-gyro-bias-like-consoles-w.patch
+	source = 0006-hidapi-Fix-building-the-Switch-2-stick-models-with-M.patch
+	source = 0007-hidapi-Stop-pausing-the-rumble-thread-after-every-re.patch
+	source = 0008-hidapi-Play-Switch-2-rumble-frames-at-the-console-s-.patch
+	source = 0009-hidapi-Replace-a-Switch-2-rumble-report-that-is-stil.patch
+	source = 0010-hidapi-Report-the-battery-and-vibration-stops-of-Swi.patch
 	sha512sums = SKIP
-	sha512sums = 00713c27b919906655dff933ad3ad1163a8e9721dceef74893b3c4beb20f4621afe03bc1183489dc10c4588fd4243bcb2d56bd87a6f76c479957709920c14c5f
-	sha512sums = 0e821409d0e75fd671a1b1563806fb136ab11e8558c4c7dcf6ba761cf9d7e15e00ed477fda8512e40c0fb088043a1ed114f778716750f3ff784e0987daae2116
-	sha512sums = c2ff03dbb2d3db6e91cc674715842d7c5700f3e9d6f5311d163232fe51e29a9aa3cf6048d2d22d723c93a722c59979804800b8b5bda228f6e80095e42e40a45a
+	sha512sums = 482e8db9f65567a693d1905e4bb14b94e3e03bba1ef7ddd05cf263db799d74ab6cf14791d147d0db74d1e3a1324ebbc72a29749dec05fe3ecd44f82098c2d4a0
+	sha512sums = 5301e099c5b774427dadac65fe9088793a086c15bc4360c609ca969b4296b503f636febaa17af1d49901129ffad0af55012be4e98f44f4e6d195b2bc0271ec67
+	sha512sums = c19b0973ac6b36c88db864f5f1bc3f760752291fea41ad38687668f1da163b2fdb601423e30c16b1ec0468e488939a7c2721806686b6f98f33560284bdfc8cd2
+	sha512sums = b9d98f94ffea19cd473b6510b0acd48cb1513e1da6bc8f1163ef12de87105c0405b5ce70ab9ede35d7d867f5497f69d5c71a3a97d5a969b1f908517f9a3e2e3b
+	sha512sums = 8a25a47f95a1cc7591b7425ac2732f5e85530279d5b6edb8cf07dc0c86970fad6aa44f1ea3b08025b009cd1912e115b10e6cd0072555325a98c95257da513b24
+	sha512sums = 480b3b4f64376c4e37cf7fb54d2e31392b72cce510cd8de4b0acba6fdd4bd3964f719c34f9ea7d21b03eece2d64ec0b3e8673feee86008b9d930e9fa31a99375
+	sha512sums = 1be63fdee8501cda496d654409955a9279b2f475d2bd300e03d763d3d6c1e63cea7c77ed02aa42008a47f6f1d2ff46811bbc74aeb42aeefae03268f5bf3296a8
+	sha512sums = d43d6971bc7b7b9378405b83390fe6068ffbc6f71d7301d6f80450fd741c28406eba3f3dfe73c6365ad6f9ea3a2bb028b912292d804eb40a90ce01c24ceb4c38
+	sha512sums = 2d5ac7ce733587be59b8686f211a5cecaef306d69d81a734bdf73fcc5ee66a2c966bf2aa326b68d870752074f2da32159fb82a6cd68230dd0b5dfb9a34284218
+	sha512sums = ba97112890f2e9b351d4e2aa65b314e0cb0ec0ebaedd32fd7888aaca0ef33ab107ebb66aa7574464291c8801c6c3642e40647c6d418db2305c0bef2a4d292120
 
 pkgname = lib32-sdl3-git
