@@ -2,7 +2,7 @@
 # Maintainer: Judas Drekonym <judas.drekonym@gmail.com>
 _pkgname=shadps4
 pkgname=$_pkgname-git
-pkgver=0.22.0.r4.ge1fd963
+pkgver=0.22.0.r11.gd4d90f3
 pkgrel=1
 pkgdesc="Sony PlayStation 4 emulator (CLI)"
 arch=('aarch64' 'x86_64')
@@ -127,6 +127,8 @@ prepare() {
 	# fix magic_enum 0.10+ compatibility
 	sed -i 's|GroupAny|Memtime|' src/shader_recompiler/ir/opcodes.h
 	sed -i '/project(shadPS4/a add_compile_definitions(MAGIC_ENUM_NO_AUTO_IS_FLAGS)' CMakeLists.txt
+	# fix unaligned atomic<ImeKeyboardUse> generating __atomic_compare_exchange on clang + libstdc++
+	sed -i 's|struct ImeKeyboardUse {|struct alignas(4) ImeKeyboardUse {|' src/core/libraries/ime/ime_keyboard.cpp
 }
 
 build() {
