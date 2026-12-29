@@ -1,4 +1,4 @@
-From 6980ef04a61f5efb92c9a3c135b21e613504b6e5 Mon Sep 17 00:00:00 2001
+From a069bb3cd55c4706cc391071e56bfb0d275bc154 Mon Sep 17 00:00:00 2001
 From: Judas Drekonym <77771385+RAMDRAGONS@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 11:10:41 -0500
 Subject: [PATCH 03/10] hidapi: Match the console's handling of Switch
@@ -27,16 +27,16 @@ together far more than the console's limit for one actuator. Limit
 their sum the way the console does. The N64 controller's Rumble Pak can
 only be turned on or off, so send it the console's pattern for on.
 ---
- src/joystick/hidapi/SDL_hidapi_switch.c | 889 +++++++++++++-----------
- 1 file changed, 501 insertions(+), 388 deletions(-)
+ src/joystick/hidapi/SDL_hidapi_switch.c | 910 ++++++++++++++----------
+ 1 file changed, 517 insertions(+), 393 deletions(-)
 
 diff --git a/src/joystick/hidapi/SDL_hidapi_switch.c b/src/joystick/hidapi/SDL_hidapi_switch.c
-index 68ef6231c..63028faea 100644
+index a1255619f..dd5c997ab 100644
 --- a/src/joystick/hidapi/SDL_hidapi_switch.c
 +++ b/src/joystick/hidapi/SDL_hidapi_switch.c
-@@ -57,11 +57,83 @@
- // How often you have to refresh a long duration rumble to keep the motors running
- #define RUMBLE_REFRESH_FREQUENCY_MS 50
+@@ -60,11 +60,84 @@
+ // How many extra times to send the stop command, some third party controllers occasionally miss it
+ #define RUMBLE_STOP_REPEAT_COUNT 3
  
 -#define SWITCH_GYRO_SCALE  14.2842f
 -#define SWITCH_ACCEL_SCALE 4096.f
@@ -61,8 +61,9 @@ index 68ef6231c..63028faea 100644
 +#define SWITCH_CAL_USER_RIGHT_DATA_ADDR     0x801D
 +#define SWITCH_CAL_FACTORY_LEFT_DATA_ADDR   0x603D
 +#define SWITCH_CAL_FACTORY_RIGHT_DATA_ADDR  0x6046
-+#define SWITCH_CAL_STICK_DATA_SIZE          9
-+#define SWITCH_STICK_PARAM_LEFT_ADDR        0x6086
++// The parameters of the left stick follow the accelerometer reading of the controller lying flat
++#define SWITCH_IMU_HORIZONTAL_ADDR          0x6080
++#define SWITCH_IMU_HORIZONTAL_SIZE          6
 +#define SWITCH_STICK_PARAM_RIGHT_ADDR       0x6098
 +#define SWITCH_STICK_PARAM_SIZE             18
 +#define SWITCH_IMU_CAL_FACTORY_DATA_ADDR    0x6020
@@ -122,7 +123,16 @@ index 68ef6231c..63028faea 100644
  
  enum
  {
-@@ -294,6 +366,12 @@ typedef enum
+@@ -135,7 +208,7 @@ typedef enum
+ #define k_unSwitchUSBPacketLength        k_unSwitchMaxOutputPacketLength
+ 
+ #define k_unSPIStickFactoryCalibrationStartOffset 0x603D
+-#define k_unSPIStickFactoryCalibrationEndOffset   0x604E
++#define k_unSPIStickFactoryCalibrationEndOffset   0x6055 // Includes the controller colors, matching the 25 byte read done by the console
+ #define k_unSPIStickFactoryCalibrationLength      (k_unSPIStickFactoryCalibrationEndOffset - k_unSPIStickFactoryCalibrationStartOffset + 1)
+ 
+ #define k_unSPIStickUserCalibrationStartOffset 0x8010
+@@ -298,6 +371,12 @@ typedef enum
      SWITCH_ENHANCED_REPORT_HINT_AUTO
  } HIDAPI_Switch_EnhancedReportHint;
  
@@ -135,7 +145,11 @@ index 68ef6231c..63028faea 100644
  typedef struct
  {
      SDL_HIDAPI_Device *device;
-@@ -326,10 +404,12 @@ typedef struct
+@@ -328,14 +407,15 @@ typedef struct
+     bool m_bSensorsSupported;
+     bool m_bReportSensors;
+     bool m_bHasSensorData;
+-    bool m_bHasUserIMUCalibration;
      Uint64 m_ulLastInput;
      bool m_bTimedOut;
      Uint64 m_ulLastIMUReset;
@@ -152,7 +166,7 @@ index 68ef6231c..63028faea 100644
      bool m_bVerticalMode;
      SDL_PowerState m_ePowerState;
      int m_nPowerPercent;
-@@ -338,15 +418,7 @@ typedef struct
+@@ -344,15 +424,7 @@ typedef struct
      SwitchSimpleStatePacket_t m_lastSimpleState;
      SwitchStatePacket_t m_lastFullState;
  
@@ -169,7 +183,7 @@ index 68ef6231c..63028faea 100644
  
      struct StickExtents
      {
-@@ -355,22 +427,10 @@ typedef struct
+@@ -361,22 +433,10 @@ typedef struct
              Sint16 sMin;
              Sint16 sMax;
          } axis[2];
@@ -195,7 +209,7 @@ index 68ef6231c..63028faea 100644
  } SDL_DriverSwitch_Context;
  
  static int ReadInput(SDL_DriverSwitch_Context *ctx)
-@@ -572,34 +632,45 @@ static bool WriteProprietary(SDL_DriverSwitch_Context *ctx, ESwitchProprietaryCo
+@@ -578,34 +638,45 @@ static bool WriteProprietary(SDL_DriverSwitch_Context *ctx, ESwitchProprietaryCo
      return false;
  }
  
@@ -262,7 +276,7 @@ index 68ef6231c..63028faea 100644
  }
  
  static void SetNeutralRumble(SDL_HIDAPI_Device *device, SwitchRumbleData_t *pRumble)
-@@ -990,237 +1061,302 @@ static bool SetIMUEnabled(SDL_DriverSwitch_Context *ctx, bool enabled)
+@@ -996,242 +1067,318 @@ static bool SetIMUEnabled(SDL_DriverSwitch_Context *ctx, bool enabled)
      return WriteSubcommand(ctx, k_eSwitchSubcommandIDs_EnableIMU, &imu_data, sizeof(imu_data), NULL);
  }
  
@@ -280,13 +294,20 @@ index 68ef6231c..63028faea 100644
 +    return true;
 +}
 +
-+// User calibrations are only present if they are preceded by magic bytes
-+static bool HasUserCalibration(SDL_DriverSwitch_Context *ctx, Uint32 address)
++// Some clones only answer the reads that consoles do, so read the sticks and the IMU magic at once like them
++static void ReadUserCalibration(SDL_DriverSwitch_Context *ctx, Uint8 data[k_unSPIStickUserCalibrationLength])
 +{
-+    Uint8 magic[2];
++    if (!ReadSPIFlash(ctx, k_unSPIStickUserCalibrationStartOffset, k_unSPIStickUserCalibrationLength, data)) {
++        SDL_memset(data, 0xFF, k_unSPIStickUserCalibrationLength);
++    }
++}
 +
-+    return ReadSPIFlash(ctx, address, sizeof(magic), magic) &&
-+           magic[0] == SWITCH_CAL_USER_MAGIC_0 && magic[1] == SWITCH_CAL_USER_MAGIC_1;
++// User calibrations are only present if they are preceded by magic bytes
++static bool HasUserCalibration(const Uint8 *data, Uint32 address)
++{
++    const Uint8 *magic = &data[address - k_unSPIStickUserCalibrationStartOffset];
++
++    return magic[0] == SWITCH_CAL_USER_MAGIC_0 && magic[1] == SWITCH_CAL_USER_MAGIC_1;
 +}
 +
 +static void ReadCalibrationInfo(SDL_DriverSwitch_Context *ctx)
@@ -369,12 +390,14 @@ index 68ef6231c..63028faea 100644
 +    }
 +}
 +
-+static void RequestStickModel(SDL_DriverSwitch_Context *ctx, Uint32 address, NintendoStickModel *model)
++static void RequestStickModel(SDL_DriverSwitch_Context *ctx, bool left_stick, NintendoStickModel *model)
 +{
-+    Uint8 raw[SWITCH_STICK_PARAM_SIZE];
++    Uint8 raw[SWITCH_IMU_HORIZONTAL_SIZE + SWITCH_STICK_PARAM_SIZE];
++    Uint32 address = left_stick ? SWITCH_IMU_HORIZONTAL_ADDR : SWITCH_STICK_PARAM_RIGHT_ADDR;
++    Uint8 offset = left_stick ? SWITCH_IMU_HORIZONTAL_SIZE : 0;
 +
-+    if (ctx->m_ucCalibrationFormat && ReadSPIFlash(ctx, address, sizeof(raw), raw)) {
-+        ParseStickModel(ctx, model, raw);
++    if (ctx->m_ucCalibrationFormat && ReadSPIFlash(ctx, address, (Uint8)(offset + SWITCH_STICK_PARAM_SIZE), raw)) {
++        ParseStickModel(ctx, model, &raw[offset]);
 +        if (StickModelIsValid(model)) {
 +            return;
 +        }
@@ -393,15 +416,10 @@ index 68ef6231c..63028faea 100644
 +           stroke[1] < model->center_max;
 +}
 +
-+static bool ReadStickCalibration(SDL_DriverSwitch_Context *ctx, Uint32 address, const NintendoStickModel *model, NintendoStick *stick, bool left_stick)
++static bool ParseStickCalibration(const Uint8 *raw, const NintendoStickModel *model, NintendoStick *stick, bool left_stick)
 +{
-+    Uint8 raw[SWITCH_CAL_STICK_DATA_SIZE];
 +    Uint16 center_x, center_y;
 +    Uint16 stroke_x[2], stroke_y[2];
-+
-+    if (!ReadSPIFlash(ctx, address, sizeof(raw), raw)) {
-+        return false;
-+    }
 +
 +    // The order differs between the sticks
 +    if (left_stick) {
@@ -446,23 +464,25 @@ index 68ef6231c..63028faea 100644
 +    }
 +}
 +
-+static void LoadStick(SDL_DriverSwitch_Context *ctx, NintendoStick *stick, bool left_stick)
++static void LoadStick(SDL_DriverSwitch_Context *ctx, const Uint8 *user, const Uint8 *factory, NintendoStick *stick, bool left_stick)
 +{
 +    NintendoStickModel model;
 +    bool ok = false;
 +
 +    stick->axial_deadzone = ctx->m_eControllerType == k_eSwitchDeviceInfoControllerType_N64;
 +
-+    RequestStickModel(ctx, left_stick ? SWITCH_STICK_PARAM_LEFT_ADDR : SWITCH_STICK_PARAM_RIGHT_ADDR, &model);
++    RequestStickModel(ctx, left_stick, &model);
 +
 +    if (ctx->m_ucCalibrationFormat) {
-+        if (HasUserCalibration(ctx, left_stick ? SWITCH_CAL_USER_LEFT_MAGIC_ADDR : SWITCH_CAL_USER_RIGHT_MAGIC_ADDR)) {
-+            ok = ReadStickCalibration(ctx, left_stick ? SWITCH_CAL_USER_LEFT_DATA_ADDR : SWITCH_CAL_USER_RIGHT_DATA_ADDR,
-+                                      &model, stick, left_stick);
++        if (HasUserCalibration(user, left_stick ? SWITCH_CAL_USER_LEFT_MAGIC_ADDR : SWITCH_CAL_USER_RIGHT_MAGIC_ADDR)) {
++            Uint32 address = left_stick ? SWITCH_CAL_USER_LEFT_DATA_ADDR : SWITCH_CAL_USER_RIGHT_DATA_ADDR;
++
++            ok = ParseStickCalibration(&user[address - k_unSPIStickUserCalibrationStartOffset], &model, stick, left_stick);
 +        }
 +        if (!ok) {
-+            ok = ReadStickCalibration(ctx, left_stick ? SWITCH_CAL_FACTORY_LEFT_DATA_ADDR : SWITCH_CAL_FACTORY_RIGHT_DATA_ADDR,
-+                                      &model, stick, left_stick);
++            Uint32 address = left_stick ? SWITCH_CAL_FACTORY_LEFT_DATA_ADDR : SWITCH_CAL_FACTORY_RIGHT_DATA_ADDR;
++
++            ok = ParseStickCalibration(&factory[address - k_unSPIStickFactoryCalibrationStartOffset], &model, stick, left_stick);
 +        }
 +    }
 +
@@ -481,14 +501,25 @@ index 68ef6231c..63028faea 100644
 -    SwitchSubcommandInputPacket_t *factory_reply = NULL;
 -    SwitchSPIOpData_t readUserParams;
 -    SwitchSPIOpData_t readFactoryParams;
++    Uint8 user[k_unSPIStickUserCalibrationLength] = { 0 };
++    // This is an invalid calibration, in case it can't be read
++    Uint8 factory[k_unSPIStickFactoryCalibrationLength] = { 0 };
+ 
+-    // Read User Calibration Info
+-    readUserParams.unAddress = k_unSPIStickUserCalibrationStartOffset;
+-    readUserParams.ucLength = k_unSPIStickUserCalibrationLength;
 +    switch (ctx->m_eControllerType) {
 +    case k_eSwitchDeviceInfoControllerType_Unknown:
 +    case k_eSwitchDeviceInfoControllerType_JoyConLeft:
 +    case k_eSwitchDeviceInfoControllerType_JoyConRight:
 +    case k_eSwitchDeviceInfoControllerType_ProController:
 +    case k_eSwitchDeviceInfoControllerType_N64:
-+        LoadStick(ctx, &ctx->m_Sticks[0], true);
-+        LoadStick(ctx, &ctx->m_Sticks[1], false);
++        if (ctx->m_ucCalibrationFormat) {
++            ReadUserCalibration(ctx, user);
++            ReadSPIFlash(ctx, k_unSPIStickFactoryCalibrationStartOffset, sizeof(factory), factory);
++        }
++        LoadStick(ctx, user, factory, &ctx->m_Sticks[0], true);
++        LoadStick(ctx, user, factory, &ctx->m_Sticks[1], false);
 +        break;
 +    default:
 +        // Licensed controllers may have incompatible flash layouts, and others have no sticks
@@ -498,9 +529,8 @@ index 68ef6231c..63028faea 100644
 +    }
 +}
  
--    // Read User Calibration Info
--    readUserParams.unAddress = k_unSPIStickUserCalibrationStartOffset;
--    readUserParams.ucLength = k_unSPIStickUserCalibrationLength;
+-    // This isn't readable on all controllers, so ignore failure
+-    WriteSubcommand(ctx, k_eSwitchSubcommandIDs_SPIFlashRead, (uint8_t *)&readUserParams, sizeof(readUserParams), &user_reply);
 +// Consoles reject IMU calibrations with any value outside of these ranges
 +static bool IMUCalibrationIsValid(const SwitchIMUCalibration *accel, const SwitchIMUCalibration *gyro)
 +{
@@ -515,18 +545,15 @@ index 68ef6231c..63028faea 100644
 +    return true;
 +}
  
--    // This isn't readable on all controllers, so ignore failure
--    WriteSubcommand(ctx, k_eSwitchSubcommandIDs_SPIFlashRead, (uint8_t *)&readUserParams, sizeof(readUserParams), &user_reply);
+-    // Read Factory Calibration Info
+-    readFactoryParams.unAddress = k_unSPIStickFactoryCalibrationStartOffset;
+-    readFactoryParams.ucLength = k_unSPIStickFactoryCalibrationLength;
 +static bool ReadIMUCalibration(SDL_DriverSwitch_Context *ctx, Uint32 address)
 +{
 +    Uint8 raw[SWITCH_IMU_CAL_DATA_SIZE];
 +    SwitchIMUCalibration accel;
 +    SwitchIMUCalibration gyro;
  
--    // Read Factory Calibration Info
--    readFactoryParams.unAddress = k_unSPIStickFactoryCalibrationStartOffset;
--    readFactoryParams.ucLength = k_unSPIStickFactoryCalibrationLength;
--
 -    // Automatically select the user calibration if magic bytes are set
 -    if (user_reply && user_reply->stickUserCalibration.rgucLeftMagic[0] == 0xB2 && user_reply->stickUserCalibration.rgucLeftMagic[1] == 0xA1) {
 -        have_left_stick_cal = true;
@@ -547,15 +574,21 @@ index 68ef6231c..63028faea 100644
 +        gyro.scale[i] = (Sint16)(raw[j + 18] | (raw[j + 19] << 8));
      }
  
+-    // The user IMU calibration magic is at the end of this read, check it here so we only read the user IMU calibration if it's set
+-    if (user_reply &&
+-        user_reply->stickUserCalibration.rgucIMUMagic[0] == 0xB2 &&
+-        user_reply->stickUserCalibration.rgucIMUMagic[1] == 0xA1) {
+-        ctx->m_bHasUserIMUCalibration = true;
++    if (!IMUCalibrationIsValid(&accel, &gyro)) {
++        return false;
+     }
+ 
 -    // Only read the factory calibration info if we failed to receive the correct magic bytes
 -    if (!have_left_stick_cal || !have_right_stick_cal) {
 -        // Read Factory Calibration Info
 -        readFactoryParams.unAddress = k_unSPIStickFactoryCalibrationStartOffset;
 -        readFactoryParams.ucLength = k_unSPIStickFactoryCalibrationLength;
-+    if (!IMUCalibrationIsValid(&accel, &gyro)) {
-+        return false;
-+    }
- 
+-
 -        if (WriteSubcommand(ctx, k_eSwitchSubcommandIDs_SPIFlashRead, (uint8_t *)&readFactoryParams, sizeof(readFactoryParams), &factory_reply)) {
 -            // We successfully read the calibration data
 -            // Avoid overriding user calibration if it's present for only one stick (known to happen on JoyCons)
@@ -641,6 +674,7 @@ index 68ef6231c..63028faea 100644
  {
 -    bool have_imu_cal = false;
 -    SwitchSubcommandInputPacket_t *reply = NULL;
++    Uint8 user[k_unSPIStickUserCalibrationLength];
 +    bool ok = false;
  
 -    // Read Calibration Info
@@ -673,22 +707,20 @@ index 68ef6231c..63028faea 100644
 -        sGyroSensCoeffY = (pIMUScale[21] << 8) | pIMUScale[20];
 -        sGyroSensCoeffZ = (pIMUScale[23] << 8) | pIMUScale[22];
 -
--        // Check for user calibration data. If it's present and set, it'll override the factory settings
--        readParams.unAddress = k_unSPIIMUUserScaleStartOffset;
--        readParams.ucLength = k_unSPIIMUUserScaleLength;
--        if (WriteSubcommand(ctx, k_eSwitchSubcommandIDs_SPIFlashRead, (uint8_t *)&readParams, sizeof(readParams), &reply)) {
--            Uint8 *pUserIMUScale = reply->spiReadData.rgucReadData;
+-        // If user calibration data is present, it'll override the factory settings
+-        if (ctx->m_bHasUserIMUCalibration) {
+-            readParams.unAddress = k_unSPIIMUUserScaleStartOffset;
+-            readParams.ucLength = k_unSPIIMUUserScaleLength;
+-            if (WriteSubcommand(ctx, k_eSwitchSubcommandIDs_SPIFlashRead, (uint8_t *)&readParams, sizeof(readParams), &reply)) {
+-                pIMUScale = reply->spiReadData.rgucReadData;
 -
--            if ((pUserIMUScale[0] | (pUserIMUScale[1] << 8)) == 0xA1B2) {
--                pIMUScale = pUserIMUScale;
+-                sAccelRawX = (pIMUScale[1] << 8) | pIMUScale[0];
+-                sAccelRawY = (pIMUScale[3] << 8) | pIMUScale[2];
+-                sAccelRawZ = (pIMUScale[5] << 8) | pIMUScale[4];
 -
--                sAccelRawX = (pIMUScale[3] << 8) | pIMUScale[2];
--                sAccelRawY = (pIMUScale[5] << 8) | pIMUScale[4];
--                sAccelRawZ = (pIMUScale[7] << 8) | pIMUScale[6];
--
--                sGyroRawX = (pIMUScale[15] << 8) | pIMUScale[14];
--                sGyroRawY = (pIMUScale[17] << 8) | pIMUScale[16];
--                sGyroRawZ = (pIMUScale[19] << 8) | pIMUScale[18];
+-                sGyroRawX = (pIMUScale[13] << 8) | pIMUScale[12];
+-                sGyroRawY = (pIMUScale[15] << 8) | pIMUScale[14];
+-                sGyroRawZ = (pIMUScale[17] << 8) | pIMUScale[16];
 -            }
 -        }
 -
@@ -714,7 +746,8 @@ index 68ef6231c..63028faea 100644
 -            ctx->m_IMUScaleData.fGyroScaleZ = SWITCH_GYRO_SCALE_MULT / ((float)sGyroSensCoeffZ - (float)sGyroRawZ) * SDL_PI_F / 180.0f;
 -
 -            have_imu_cal = true;
-+    if (HasUserCalibration(ctx, SWITCH_IMU_CAL_USER_MAGIC_ADDR)) {
++    ReadUserCalibration(ctx, user);
++    if (HasUserCalibration(user, SWITCH_IMU_CAL_USER_MAGIC_ADDR)) {
 +        ok = ReadIMUCalibration(ctx, SWITCH_IMU_CAL_USER_DATA_ADDR);
 +    }
 +    if (!ok) {
@@ -772,7 +805,7 @@ index 68ef6231c..63028faea 100644
  static Sint16 ApplySimpleStickCalibration(SDL_DriverSwitch_Context *ctx, int nStick, int nAxis, Sint16 sRawValue)
  {
      // 0x8000 is the neutral value for all joystick axes
-@@ -1667,6 +1803,7 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
+@@ -1678,6 +1825,7 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
              }
          }
  
@@ -780,7 +813,7 @@ index 68ef6231c..63028faea 100644
          LoadStickCalibration(ctx);
  
          if (ctx->m_eControllerType != k_eSwitchDeviceInfoControllerType_HVCLeft &&
-@@ -1737,7 +1874,6 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
+@@ -1748,7 +1896,6 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
      // Set up for input
      ctx->m_bSyncWrite = false;
      ctx->m_ulLastIMUReset = ctx->m_ulLastInput = SDL_GetTicks();
@@ -788,7 +821,7 @@ index 68ef6231c..63028faea 100644
  
      // Set up for vertical mode
      ctx->m_bVerticalMode = SDL_GetHintBoolean(SDL_HINT_JOYSTICK_HIDAPI_VERTICAL_JOY_CONS, false);
-@@ -1747,20 +1883,22 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
+@@ -1758,20 +1905,22 @@ static bool HIDAPI_DriverSwitch_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joys
  
  static bool HIDAPI_DriverSwitch_ActuallyRumbleJoystick(SDL_DriverSwitch_Context *ctx, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
  {
@@ -824,7 +857,7 @@ index 68ef6231c..63028faea 100644
      } else {
          SetNeutralRumble(ctx->device, &ctx->m_RumblePacket.rumbleData[0]);
          SetNeutralRumble(ctx->device, &ctx->m_RumblePacket.rumbleData[1]);
-@@ -1948,8 +2086,7 @@ static bool HIDAPI_DriverSwitch_SetJoystickSensorsEnabled(SDL_HIDAPI_Device *dev
+@@ -1969,8 +2118,7 @@ static bool HIDAPI_DriverSwitch_SetJoystickSensorsEnabled(SDL_HIDAPI_Device *dev
      }
  
      ctx->m_bReportSensors = enabled;
@@ -834,7 +867,7 @@ index 68ef6231c..63028faea 100644
  
      UpdateInputMode(ctx);
      SetIMUEnabled(ctx, enabled);
-@@ -2417,6 +2554,7 @@ static void HandleSimpleControllerState(SDL_Joystick *joystick, SDL_DriverSwitch
+@@ -2438,6 +2586,7 @@ static void HandleSimpleControllerState(SDL_Joystick *joystick, SDL_DriverSwitch
  
  static void SendSensorUpdate(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch_Context *ctx, SDL_SensorType type, Uint64 sensor_timestamp, const Sint16 *values)
  {
@@ -842,7 +875,7 @@ index 68ef6231c..63028faea 100644
      float data[3];
  
      /* Note the order of components has been shuffled to match PlayStation controllers,
-@@ -2424,18 +2562,19 @@ static void SendSensorUpdate(Uint64 timestamp, SDL_Joystick *joystick, SDL_Drive
+@@ -2445,18 +2594,19 @@ static void SendSensorUpdate(Uint64 timestamp, SDL_Joystick *joystick, SDL_Drive
       * users will want consistent axis mappings across devices.
       */
      if (type == SDL_SENSOR_GYRO || type == SDL_SENSOR_GYRO_L || type == SDL_SENSOR_GYRO_R) {
@@ -872,7 +905,7 @@ index 68ef6231c..63028faea 100644
  
      // Right Joy-Con flips some axes, so let's flip them back for consistency
      if (ctx->m_eControllerType == k_eSwitchDeviceInfoControllerType_JoyConRight) {
-@@ -2462,9 +2601,62 @@ static void SendSensorUpdate(Uint64 timestamp, SDL_Joystick *joystick, SDL_Drive
+@@ -2483,9 +2633,62 @@ static void SendSensorUpdate(Uint64 timestamp, SDL_Joystick *joystick, SDL_Drive
      SDL_SendJoystickSensor(timestamp, joystick, type, sensor_timestamp, data, 3);
  }
  
@@ -935,7 +968,7 @@ index 68ef6231c..63028faea 100644
  
      if (packet->controllerState.rgucButtons[1] != ctx->m_lastFullState.controllerState.rgucButtons[1]) {
          Uint8 data = packet->controllerState.rgucButtons[1];
-@@ -2498,18 +2690,15 @@ static void HandleCombinedControllerStateL(Uint64 timestamp, SDL_Joystick *joyst
+@@ -2519,18 +2722,15 @@ static void HandleCombinedControllerStateL(Uint64 timestamp, SDL_Joystick *joyst
          SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
      }
  
@@ -958,7 +991,7 @@ index 68ef6231c..63028faea 100644
  
      if (packet->controllerState.rgucButtons[0] != ctx->m_lastFullState.controllerState.rgucButtons[0]) {
          Uint8 data = packet->controllerState.rgucButtons[0];
-@@ -2531,18 +2720,14 @@ static void HandleCombinedControllerStateR(Uint64 timestamp, SDL_Joystick *joyst
+@@ -2552,18 +2752,14 @@ static void HandleCombinedControllerStateR(Uint64 timestamp, SDL_Joystick *joyst
          SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_GUIDE, ((data & 0x10) != 0));
      }
  
@@ -981,7 +1014,7 @@ index 68ef6231c..63028faea 100644
  
      if (packet->controllerState.rgucButtons[1] != ctx->m_lastFullState.controllerState.rgucButtons[1]) {
          Uint8 data = packet->controllerState.rgucButtons[1];
-@@ -2563,18 +2748,14 @@ static void HandleMiniControllerStateL(Uint64 timestamp, SDL_Joystick *joystick,
+@@ -2584,18 +2780,14 @@ static void HandleMiniControllerStateL(Uint64 timestamp, SDL_Joystick *joystick,
          SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SWITCH_LEFT_PADDLE2, ((data & 0x80) != 0));
      }
  
@@ -1004,7 +1037,7 @@ index 68ef6231c..63028faea 100644
  
      if (packet->controllerState.rgucButtons[0] != ctx->m_lastFullState.controllerState.rgucButtons[0]) {
          Uint8 data = packet->controllerState.rgucButtons[0];
-@@ -2595,13 +2776,9 @@ static void HandleMiniControllerStateR(Uint64 timestamp, SDL_Joystick *joystick,
+@@ -2616,13 +2808,9 @@ static void HandleMiniControllerStateR(Uint64 timestamp, SDL_Joystick *joystick,
          SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_GUIDE, ((data & 0x10) != 0));
      }
  
@@ -1021,7 +1054,7 @@ index 68ef6231c..63028faea 100644
  }
  
  static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_Context *ctx, SwitchStatePacket_t *packet)
-@@ -2622,6 +2799,7 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
+@@ -2643,6 +2831,7 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
          }
      } else {
          Sint16 axis;
@@ -1029,7 +1062,7 @@ index 68ef6231c..63028faea 100644
  
          if (packet->controllerState.rgucButtons[0] != ctx->m_lastFullState.controllerState.rgucButtons[0]) {
              Uint8 data = packet->controllerState.rgucButtons[0];
-@@ -2673,21 +2851,13 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
+@@ -2694,21 +2883,13 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
          axis = (packet->controllerState.rgucButtons[2] & 0x80) ? 32767 : -32768;
          SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
  
@@ -1057,7 +1090,7 @@ index 68ef6231c..63028faea 100644
      }
  
      /* High nibble of battery/connection byte is battery level, low nibble is connection status (always 0 on 8BitDo Pro 2)
-@@ -2729,65 +2899,8 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
+@@ -2750,65 +2931,8 @@ static void HandleFullControllerState(SDL_Joystick *joystick, SDL_DriverSwitch_C
                                 imuState[0].sAccelY != 0 ||
                                 imuState[0].sAccelX != 0);
          if (bHasSensorData) {
