@@ -8,7 +8,7 @@ _mainpkgname="$_projectname-emu"
 _toolpkgname="$_projectname-emu-tool"
 pkgbase="$_mainpkgname-git"
 pkgname=("$pkgbase" "$_toolpkgname-git")
-pkgver=2609.r380.g17a99746a9
+pkgver=2612.r114.gc0e9ed325a
 pkgrel=1
 pkgdesc='A Gamecube / Wii emulator'
 _pkgdescappend=' - git version'
@@ -74,7 +74,6 @@ prepare() {
 		[tinygltf]='tinygltf/tinygltf'
 		[vh]='Vulkan-Headers'
 		[vma]='VulkanMemoryAllocator'
-		[watcher]='watcher/watcher'
 	)
 
 	for _submod in "${!_submodules[@]}"; do
@@ -87,9 +86,16 @@ prepare() {
 	# Provide FetchContent dependencies
 	if [ -d '.FetchContent/' ]; then rm -rf '.FetchContent/'; fi
 	mkdir '.FetchContent/'
-	_mgba_commit="$(sed -n 's/^[[:space:]]*GIT_TAG[[:space:]]\+\([^[:space:]]\+\).*/\1/p' 'Externals/mGBA/CMakeLists.txt')"
-	git -c protocol.file.allow=always clone --no-checkout "$srcdir/$pkgbase-mgba/" '.FetchContent/mgba'
-	git -C '.FetchContent/mgba' checkout "$_mgba_commit"
+	declare -A _fetchcontent=(
+		[mgba]='mGBA'
+		[watcher]='watcher'
+	)
+
+	for _fc in "${!_fetchcontent[@]}"; do
+		_commit="$(sed -n 's/^[[:space:]]*GIT_TAG[[:space:]]\+\([^[:space:]]\+\).*/\1/p' "Externals/${_fetchcontent[$_fc]}/CMakeLists.txt")"
+		git -c protocol.file.allow=always clone --no-checkout "$srcdir/$pkgbase-$_fc/" ".FetchContent/$_fc"
+		git -C ".FetchContent/$_fc" checkout "$_commit"
+	done
 }
 
 pkgver() {
