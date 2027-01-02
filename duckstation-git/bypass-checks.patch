@@ -1,5 +1,5 @@
 diff --git i/CMakeLists.txt w/CMakeLists.txt
-index 12122c90c..6590e493b 100644
+index bfda18462..d6097c91c 100644
 --- i/CMakeLists.txt
 +++ w/CMakeLists.txt
 @@ -14,7 +14,7 @@ if(${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_BINARY_DIR})
@@ -12,11 +12,11 @@ index 12122c90c..6590e493b 100644
  endif()
  
 diff --git i/CMakeModules/DuckStationBuildSummary.cmake w/CMakeModules/DuckStationBuildSummary.cmake
-index 33fc2398b..5bbfc3773 100644
+index 5c233b381..7b5244631 100644
 --- i/CMakeModules/DuckStationBuildSummary.cmake
 +++ w/CMakeModules/DuckStationBuildSummary.cmake
-@@ -24,26 +24,12 @@ if(BUILD_TESTS)
-   message(STATUS "[Extra] Building unit tests.")
+@@ -30,26 +30,12 @@ if(ENABLE_PGXP_LOOKUP_MARKERS)
+   message(STATUS "[Extra] Building with PGXP lookup markers.")
  endif()
  
 -# Refuse to build in hostile package environments. The code and build script licenses do not allow for
@@ -45,7 +45,7 @@ index 33fc2398b..5bbfc3773 100644
  elseif(DEFINED HOST_PAGE_SIZE)
    message(STATUS "Building with detected page size of ${HOST_PAGE_SIZE}")
  endif()
-@@ -52,9 +38,7 @@ if(DEFINED HOST_CACHE_LINE_SIZE)
+@@ -58,9 +44,7 @@ if(DEFINED HOST_CACHE_LINE_SIZE)
  endif()
  
  if(NOT IS_SUPPORTED_COMPILER)
@@ -57,10 +57,10 @@ index 33fc2398b..5bbfc3773 100644
  
  if(CPU_ARCH_X64 AND DISABLE_SSE4)
 diff --git i/src/duckstation-qt/autoupdaterdialog.cpp w/src/duckstation-qt/autoupdaterdialog.cpp
-index b99c867b5..a7a431abc 100644
+index 45cf8d220..2507c9925 100644
 --- i/src/duckstation-qt/autoupdaterdialog.cpp
 +++ w/src/duckstation-qt/autoupdaterdialog.cpp
-@@ -138,6 +138,7 @@ AutoUpdaterDialog::~AutoUpdaterDialog()
+@@ -135,6 +135,7 @@ AutoUpdaterDialog::~AutoUpdaterDialog()
  
  void AutoUpdaterDialog::warnAboutUnofficialBuild()
  {

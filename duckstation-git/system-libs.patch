@@ -189,10 +189,10 @@ index 460fb3ab9..1af6ed452 100644
    message(WARNING "FFmpeg not found, using bundled headers.")
    set(FFMPEG_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/dep/ffmpeg/include")
 diff --git i/CMakeModules/DuckStationUtils.cmake w/CMakeModules/DuckStationUtils.cmake
-index 56a599ab9..872549265 100644
+index 7f6eab987..c067ced80 100644
 --- i/CMakeModules/DuckStationUtils.cmake
 +++ w/CMakeModules/DuckStationUtils.cmake
-@@ -386,6 +386,7 @@ function(add_resources TARGET DEST_SUBDIR SOURCE_DIR)
+@@ -377,6 +377,7 @@ function(add_resources TARGET DEST_SUBDIR SOURCE_DIR)
  endfunction()
  
  function(add_runtime_libraries TARGET)
@@ -230,28 +230,28 @@ index 8e00c16b4..1638fcfb8 100644
    {
      const char* err = dlerror();
 diff --git i/src/util/dyn_libs.cpp w/src/util/dyn_libs.cpp
-index 01cbe7914..dd97e1502 100644
+index f68a7d752..02427d0b8 100644
 --- i/src/util/dyn_libs.cpp
 +++ w/src/util/dyn_libs.cpp
-@@ -121,8 +121,16 @@ static bool LoadDynLib(const char* libname, int major_version, DynamicLibrary& d
- 
-     Error lerror;
-     DynamicLibrary lib;
--    if (!lib.Open(DynamicLibrary::GetVersionedFilename(libname, major_version).c_str(), &lerror) ||
--        !lib.ResolveSymbols(symbols.data(), symbols.size(), &lerror))
-+    bool opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, major_version).c_str(), &lerror);
+@@ -120,8 +120,16 @@ static bool OpenDynLib(const char* libname, int major_version, DynamicLibrary& d
+ {
+   Error lerror;
+   DynamicLibrary lib;
+-  if (!lib.Open(DynamicLibrary::GetVersionedFilename(libname, major_version).c_str(), &lerror) ||
+-      !lib.ResolveSymbols(symbols.data(), symbols.size(), &lerror))
++  bool opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, major_version).c_str(), &lerror);
 +#ifndef _WIN32
-+    if (!opened && std::strcmp(libname, "sqlite3") == 0)
-+      opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, 0).c_str(), &lerror);
-+    if (!opened && std::strcmp(libname, "jpeg") == 0)
-+      opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, 8).c_str(), &lerror);
-+    if (!opened && major_version >= 0)
-+      opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, -1).c_str(), &lerror);
++  if (!opened && std::strcmp(libname, "sqlite3") == 0)
++    opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, 0).c_str(), &lerror);
++  if (!opened && std::strcmp(libname, "jpeg") == 0)
++    opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, 8).c_str(), &lerror);
++  if (!opened && major_version >= 0)
++    opened = lib.Open(DynamicLibrary::GetVersionedFilename(libname, -1).c_str(), &lerror);
 +#endif
-+    if (!opened || !lib.ResolveSymbols(symbols.data(), symbols.size(), &lerror))
-     {
-       ERROR_LOG("Failed to load {}: {}", libname, lerror.GetDescription());
-       Error::SetStringFmt(error, "Failed to load {}: {}", libname, lerror.GetDescription());
++  if (!opened || !lib.ResolveSymbols(symbols.data(), symbols.size(), &lerror))
+   {
+     ERROR_LOG("Failed to load {}: {}", libname, lerror.GetDescription());
+     Error::SetStringFmt(error, "Failed to load {}: {}", libname, lerror.GetDescription());
 diff --git i/src/util/sdl_input_source.cpp w/src/util/sdl_input_source.cpp
 index a53cfb20f..ee4ffcf92 100644
 --- i/src/util/sdl_input_source.cpp
